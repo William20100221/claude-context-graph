@@ -1,0 +1,18 @@
+{
+  "name": "context-graph-claude",
+  "owner": {
+    "name": "William20100221"
+  },
+  "metadata": {
+    "description": "context-graph: memory of past sessions for Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "context-graph",
+      "source": "./",
+      "description": "Memory of past sessions for Claude Code: matching topics ride along with your prompt, Claude recalls exact earlier turns, compaction loses nothing, indexing runs quietly on Haiku.",
+      "version": "1.0.0",
+      "category": "productivity"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+---
+description: Index this session's new turns into project memory now
+allowed-tools: Bash(node:*)
+---
+
+!`node "${CLAUDE_PLUGIN_ROOT}/scripts/cli.mjs" save --session "${CLAUDE_SESSION_ID}"`
+
+If the text above asks you to save turns with the remember tool, do exactly that, then tell the user the tool's result in one line. Otherwise tell the user the result above in one line.

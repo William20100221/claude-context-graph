@@ -1,0 +1,178 @@
+/**
+ * The reports and switches behind the slash commands (`node scripts/cli.mjs <command> ...`), also
+ * usable from a terminal inside a project folder.
+ *
+ *   status              what is stored, this session's state, how indexing runs, the last error
+ *   map                 every session with its best-connected topics
+ *   find <words>        topics matching the words
+ *   recall <id>         what the recall tool returns for an id
+ *   save                index this session now (or, in self mode, ask Claude to)
+ *   off | on            stop or resume memory for this session
+ *   private | share     hide this session from other sessions, or share it again
+ *   forget [this|cN|all]  delete stored memory
+ */
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { memoryOn, sharedOn } from './core/chat.js'
+import { emptyGraph } from './core/graph.js'
+import { renderMap } from './core/render.js'
+import { loadConfig, projectRoot } from './config.js'
+import { currentSid, sidOfChat } from './current.js'
+import { findClaude, indexerMode, indexSession } from './indexer.js'
+import { indexable, loadViews } from './memory.js'
+import { selfIndexRequest } from './hooks.js'
+import { listSessions, locked, readGraph, readMeta, sessionDir, writeGraph, writeMeta, writeMsgs } from './store.js'
+import { humanTurns, readTranscript } from './transcript.js'
+
+function argValue(args, name) {
+  const i = args.indexOf(name)
+  if (i < 0) return undefined
+  const v = args[i + 1]
+  args.splice(i, 2)
+  return v
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+export async function runCli(argv, { env = process.env, cwd = process.cwd(), call } = {}) {
+  const args = [...argv]
+  const explicit = argValue(args, '--session')
+  const [command = 'status', ...rest] = args
+  const projectDir = env.CLAUDE_PROJECT_DIR || cwd
+  const root = projectRoot(projectDir, env)
+  const cfg = loadConfig(projectDir, env)
+  // An unexpanded ${CLAUDE_SESSION_ID} (older Claude Code) is no session id.
+  const given = explicit && !/^\$|^\s*$/.test(explicit) ? explicit : undefined
+  const sid = given ?? (await currentSid(root, { env }))
+  const meta = sid ? await readMeta(root, sid) : undefined
+  const turnsOf = (m) => humanTurns(readTranscript(m?.transcript))
+  const name = meta?.cid ? `c${meta.cid}` : 'this session'
+
+  switch (command) {
+    case 'status': {
+      const sessions = (await listSessions(root)).filter((s) => !s.meta.forgotten)
+      let topics = 0
+      for (const s of sessions) topics += Object.keys((await readGraph(root, s.sid)).nodes).length
+      const mode = indexerMode(cfg, env)
+      const lines = [
+        `context-graph memory for ${projectDir}`,
+        `${plural(sessions.filter((s) => Number.isInteger(s.meta.cid)).length, 'session')}, ${plural(topics, 'topic')} · stored in ${root}`
+      ]
+      if (meta) {
+        const turns = turnsOf(meta)
+        const flags = [memoryOn(meta) ? 'memory on' : 'memory off', sharedOn(meta) ? 'shared' : 'private'].join(', ')
+        lines.push(`This session: ${name}, ${plural(turns.length, 'turn')}, ${Math.min(meta.indexedTurns ?? 0, turns.length)} indexed, ${plural(indexable(meta, turns).length, 'turn')} waiting · ${flags}`)
+        const st = meta.stats ?? {}
+        lines.push(`Sent to Claude here: ${plural(st.blocks ?? 0, 'memory note')} (about ${st.blockTokens ?? 0} tokens) · ${plural(st.recalls ?? 0, 'recall')} (about ${st.recallTokens ?? 0} tokens)`)
+      } else lines.push('This session: not seen yet (the hooks record it on its first message).')
+      const claude = findClaude(env)
+      lines.push(mode === 'haiku'
+        ? `Indexing: in the background with ${cfg.indexCommand ? cfg.indexCommand.join(' ') : `claude -p --model ${cfg.model}`} every ${plural(cfg.indexEveryTurns, 'turn')}, before compaction and at session end${claude || cfg.indexCommand ? '' : ' (claude not found on PATH!)'}`
+        : mode === 'self' ? `Indexing: Claude saves its own turns every ${plural(cfg.indexEveryTurns, 'turn')} (no claude CLI on PATH, or indexer "self")` : 'Indexing: off (indexer "off")')
+      const failing = sessions.map((s) => s.meta).filter((m) => m.lastError).sort((a, b) => String(b.lastError.at).localeCompare(String(a.lastError.at)))[0]
+      if (failing) lines.push(`Last indexing problem (${failing.cid ? `c${failing.cid}` : 'a session'}, ${failing.lastError.at.slice(0, 16).replace('T', ' ')}): ${failing.lastError.message}`)
+      const log = join(root, 'index.log')
+      if (existsSync(log)) {
+        const tail = readFileSync(log, 'utf8').trim().split('\n').slice(-3)
+        if (tail[0]) lines.push('Index log (last lines):', ...tail.map((l) => `  ${l.slice(0, 200)}`))
+      }
+      lines.push('Settings: ~/.claude/context-graph/config.json or <project>/.claude/context-graph.json')
+      return lines.join('\n')
+    }
+    case 'map': {
+      const views = (await loadViews(root, sid)).filter((v) => Object.keys(v.graph.nodes).length > 0)
+      return renderMap(views).replace('/context-graph build indexes this one now', '/context-graph:save indexes this one now').replace(/ · 1 topics · /g, ' · 1 topic · ')
+    }
+    case 'find': {
+      const { search } = await import('./tools.js')
+      return (await search(root, sid, { query: rest.join(' '), limit: 20 })).text
+    }
+    case 'recall': {
+      const { recall } = await import('./tools.js')
+      return (await recall(root, sid, { id: rest.join(' '), depth: 1 }, cfg)).text
+    }
+    case 'save': {
+      if (!meta) return 'Nothing to save yet: this session has not been recorded (send a message first).'
+      if (!memoryOn(meta)) return 'Memory is off in this session; /context-graph:on turns it back on.'
+      const mode = indexerMode(cfg, env)
+      const turns = turnsOf(meta)
+      const pending = indexable(meta, turns)
+      if (pending.length === 0) return `Nothing new to save: all ${plural(turns.length, 'turn')} of ${name} are indexed.`
+      if (mode === 'self' || mode === 'off') {
+        const marked = await locked(root, async () => {
+          const m = await readMeta(root, sid)
+          const { cidFor } = await import('./store.js')
+          m.cid ??= await cidFor(root, sid)
+          m.askedThrough = pending.at(-1).turn
+          await writeMeta(root, sid, m)
+          return m
+        })
+        return selfIndexRequest(marked, await readGraph(root, sid), pending)
+      }
+      const result = await indexSession({ root, sid, cfg, all: true, ...(call ? { call } : {}) })
+      if (result.error) return `Indexing failed: ${result.error}`
+      if (result.skipped) return `Nothing indexed: ${result.skipped}.`
+      return `Indexed turns t${result.indexed[0]}-t${result.indexed[1]} of ${name}: ${plural(result.created, 'new topic')}, ${plural(result.topics, 'topic')} in this session.`
+    }
+    case 'off':
+    case 'on':
+    case 'private':
+    case 'share': {
+      if (!sid) return 'No session recorded yet: send a message first, then run this again.'
+      const turns = turnsOf(meta)
+      const after = await locked(root, async () => {
+        const m = (await readMeta(root, sid)) ?? { sid, startedAt: new Date().toISOString() }
+        if (command === 'off' && memoryOn(m)) Object.assign(m, { memoryOff: true, offFrom: turns.length + 1 })
+        if (command === 'on' && !memoryOn(m)) {
+          const from = m.offFrom ?? 1
+          if (turns.length >= from) m.gaps = [...(m.gaps ?? []), [from, turns.length]]
+          delete m.memoryOff
+          delete m.offFrom
+          m.ctx = { shown: m.ctx?.shown ?? [], listed: false, toldSelf: false, hinted: [] }
+        }
+        if (command === 'private') m.private = true
+        if (command === 'share') delete m.private
+        await writeMeta(root, sid, m)
+        return m
+      })
+      if (command === 'off') return `Memory is off for ${name}: from now on it gets no notes from earlier sessions, cannot read them, and nothing it says is indexed (also after /context-graph:on). Earlier turns stay as they were.`
+      if (command === 'on') return `Memory is on again for ${name}. What was typed while it was off stays out of memory.${after.private ? ' The session is still private.' : ''}`
+      if (command === 'private') return `${name} is private: other sessions no longer see its topics or turns. It still gets notes from shared sessions.`
+      return `${name} is shared again: other sessions can find its topics.`
+    }
+    case 'forget': {
+      const target = rest[0]?.trim() || 'this'
+      let sids
+      if (target === 'all') sids = (await listSessions(root)).map((s) => s.sid)
+      else if (target === 'this') sids = sid ? [sid] : []
+      else {
+        const other = await sidOfChat(root, target)
+        if (!other) return `No session ${target} in this project's memory.`
+        sids = [other]
+      }
+      if (sids.length === 0) return 'Nothing to forget.'
+      let removed = 0
+      for (const s of sids) {
+        await locked(root, async () => {
+          const m = await readMeta(root, s)
+          if (!m) return
+          const count = humanTurns(readTranscript(m.transcript)).length || (m.turnCount ?? 0)
+          removed += Object.keys((await readGraph(root, s)).nodes).length
+          await writeMsgs(root, s, { v: 1, t: {} })
+          await writeGraph(root, s, emptyGraph())
+          // Its turns so far are never indexed or served again; later turns are remembered as usual.
+          const gaps = count > 0 ? [...(m.gaps ?? []), [1, count]] : m.gaps
+          for (const k of ['summary', 'title', 'subject', 'type', 'project', 'parts', 'lastError']) delete m[k]
+          Object.assign(m, { gaps, indexedTurns: Math.max(m.indexedTurns ?? 0, count), askedThrough: count, forgottenAt: new Date().toISOString(), ctx: { shown: [], listed: false, toldSelf: false, hinted: [] } })
+          await writeMeta(root, s, m)
+        })
+      }
+      return `Forgot ${plural(removed, 'topic')} from ${target === 'all' ? plural(sids.length, 'session') : target === 'this' ? name : target}. Their stored text is deleted; Claude Code's own transcripts are untouched (claude purge removes those).`
+    }
+    case 'where':
+      return sid ? sessionDir(root, sid) : root
+    default:
+      return `Unknown command "${command}". Commands: status, map, find, recall, save, off, on, private, share, forget.`
+  }
+}

@@ -1,0 +1,236 @@
+/**
+ * The Claude Code hooks (hooks/hooks.json runs `node scripts/hook.mjs <event>` with the hook's JSON
+ * on stdin). Each returns the JSON to print, or undefined. A hook must never break Claude Code: the
+ * entry script catches everything and exits 0.
+ *
+ *   SessionStart       a short note that memory exists; after a compaction, this session's table of
+ *                      contents (every earlier turn, recallable word for word); catch-up indexing
+ *   UserPromptSubmit   the topics of earlier sessions that match the prompt (no model call)
+ *   Stop               every few turns, index the new ones in the background (or ask Claude to)
+ *   PreCompact         index what is not indexed yet before Claude Code summarises it
+ *   SessionEnd         index the rest
+ */
+import { memoryOn } from './core/chat.js'
+import { surfaceNodes } from './core/graph.js'
+import { estimateTokens, sliceChars } from './core/text.js'
+import { loadConfig, projectDirOf, projectRoot } from './config.js'
+import { noteCurrent, sweepPointers } from './current.js'
+import { CHILD_ENV, indexerMode, spawnIndexer } from './indexer.js'
+import { blockFor, inGap, indexable, loadViews, sameLine, startNote } from './memory.js'
+import { cidFor, ensureProject, listSessions, locked, readGraph, readMeta, updateMeta, writeMeta } from './store.js'
+import { firstKey, humanTurns, readTranscript, titleOf } from './transcript.js'
+
+const context = (hookEventName, additionalContext) => (additionalContext ? { hookSpecificOutput: { hookEventName, additionalContext } } : undefined)
+
+const freshCtx = () => ({ shown: [], listed: false, toldSelf: false, hinted: [] })
+
+const oneLine = (text, width) => {
+  const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return flat.length > width ? `${sliceChars(flat, width - 1)}…` : flat
+}
+
+/**
+ * Record what the transcript says about a session: its turns, title, first-message fingerprint and,
+ * the first time it is seen, whether it continues another session (a fork copies its parent's turns).
+ */
+async function observe(root, sid, input, turns) {
+  const sessions = turns && turns.length > 0 ? await listSessions(root) : []
+  return updateMeta(root, sid, (meta) => {
+    const now = new Date().toISOString()
+    const fresh = !meta.startedAt
+    meta.sid = sid
+    meta.startedAt ??= now
+    meta.lastActiveAt = now
+    if (input.transcript_path) meta.transcript = input.transcript_path
+    if (input.cwd) meta.cwd = input.cwd
+    meta.ctx ??= freshCtx()
+    if (!turns) return meta
+    meta.turnCount = turns.length
+    if (!meta.firstKey && turns.length > 0) {
+      meta.firstKey = firstKey(turns)
+      const parent = sessions.find((s) => s.sid !== sid && sameLine(s.meta, meta) && !s.meta.forgotten)
+      if (parent) {
+        meta.parent = parent.sid
+        // Copied turns are the parent's memory, not this session's: never indexed twice.
+        meta.inherited = Math.min(turns.length, parent.meta.turnCount ?? turns.length)
+        if (!memoryOn(parent.meta)) Object.assign(meta, { memoryOff: true, offFrom: parent.meta.offFrom ?? 1 })
+        if (parent.meta.private) meta.private = true
+        if (parent.meta.gaps) meta.gaps = parent.meta.gaps.map((g) => [...g])
+      } else if (fresh && input.source !== 'fork') meta.inherited = 0
+    }
+    if (!meta.title) {
+      const shareable = turns.filter((t) => !inGap(t.turn, meta.gaps) && (memoryOn(meta) || t.turn < (meta.offFrom ?? 1)))
+      if (shareable.length > 0) meta.title = titleOf(shareable)
+    }
+    return meta
+  })
+}
+
+/** After a failure, wait 2, 4, 8 ... minutes (at most an hour) before the next background call. */
+function backingOff(meta, now = Date.now()) {
+  if (!meta.failures || !meta.lastError?.at) return false
+  const wait = Math.min(60, 2 ** meta.failures) * 60000
+  return now - new Date(meta.lastError.at).getTime() < wait
+}
+
+/**
+ * The table of contents shown after a compaction: Claude Code's summary is lossy, so every earlier
+ * turn is listed by id, with this session's topics, within about `maxTokens`.
+ */
+export function compactNote(meta, graph, turns, { maxTokens = 1200, width = 80 } = {}) {
+  const cid = meta.cid
+  const shown = turns.filter((t) => !inGap(t.turn, meta.gaps) && (memoryOn(meta) || t.turn < (meta.offFrom ?? 1)))
+  if (shown.length === 0) return ''
+  const head = [
+    `[context-graph] This conversation${cid ? ` (c${cid})` : ''} was compacted. Its earlier turns still exist word for word.`,
+    'Before relying on an exact detail from before the compaction (wording, numbers, paths, the reason for a decision), call the recall tool with its turn id (t7) or topic id instead of trusting the summary.'
+  ]
+  const lines = []
+  const ids = surfaceNodes(graph, 30)
+  if (ids.length > 0) {
+    lines.push('Topics of this session:')
+    for (const id of ids) lines.push(`- ${cid ? `c${cid}` : ''}${id} ${graph.nodes[id].label}: ${graph.nodes[id].gist}`)
+  }
+  let budget = maxTokens - estimateTokens([...head, ...lines].join('\n'))
+  const turnLines = []
+  for (const t of [...shown].reverse()) {
+    const line = `- t${t.turn}: ${oneLine(t.text, width)}`
+    const cost = estimateTokens(line) + 1
+    if (turnLines.length > 0 && cost > budget) break
+    turnLines.unshift(line)
+    budget -= cost
+  }
+  const listedFrom = Number(/^- t(\d+)/.exec(turnLines[0] ?? '')?.[1] ?? 1)
+  const rest = listedFrom > 1 ? [`- t1-t${listedFrom - 1}: earlier turns, recall by id`] : []
+  return [...head, '', ...lines, ...(lines.length ? [''] : []), 'Turns (what the user asked):', ...rest, ...turnLines].join('\n')
+}
+
+/** The request the Stop hook makes in `self` mode: Claude saves its own turns with the remember tool. */
+export function selfIndexRequest(meta, graph, turns, width = 90) {
+  const existing = Object.entries(graph.nodes).slice(-60).map(([id, n]) => `${id} ${n.label}`).join('; ')
+  return [
+    `[context-graph] Before stopping, save turns t${turns[0].turn}-t${turns.at(-1).turn} of this session (c${meta.cid}) to the project memory so later sessions can find them.`,
+    `Call the remember tool once with chat "c${meta.cid}". One topic per decision, fact, task, artifact (file, command, repo) or open question worth recalling later; skip chit-chat.`,
+    'Each topic: label (at most 6 words, what someone would search for), gist (one line, what is true now and why), aliases (other words a later message might use, in every language the user writes), kind, turns (the t-numbers it comes from).',
+    'Reuse an existing id for the same topic; for a changed decision add the edge [new, old, "supersedes"]. If nothing is worth keeping, call remember with an empty topics list.',
+    'After the tool call, stop without writing anything else.',
+    existing ? `Existing topics: ${existing}` : 'Existing topics: none',
+    '',
+    'Turns to save:',
+    ...turns.map((t) => `- t${t.turn}: ${oneLine(t.text, width)}`)
+  ].join('\n')
+}
+
+/** Sessions of this project left with unindexed turns (a window closed before SessionEnd ran). */
+async function catchUp(root, sid, cfg, start) {
+  let started = 0
+  for (const { sid: other, meta } of await listSessions(root)) {
+    if (started >= 2) break
+    if (other === sid || meta.forgotten || !memoryOn(meta) || !meta.transcript || backingOff(meta)) continue
+    const idle = Date.now() - new Date(meta.lastActiveAt ?? 0).getTime()
+    if (idle < 15 * 60000 || (meta.turnCount ?? 0) <= Math.max(meta.indexedTurns ?? 0, meta.inherited ?? 0)) continue
+    await start(other)
+    started++
+  }
+}
+
+/**
+ * @param event 'session-start' | 'prompt' | 'stop' | 'pre-compact' | 'session-end'
+ * @param input the hook's stdin JSON
+ * @param options.start(sid) starts background indexing (tests replace it)
+ */
+export async function runHook(event, input, { env = process.env, pluginRoot, start } = {}) {
+  if (env[CHILD_ENV]) return undefined
+  const sid = String(input?.session_id ?? '')
+  if (!sid) return undefined
+  const projectDir = projectDirOf(input, env)
+  const root = projectRoot(projectDir, env)
+  const cfg = loadConfig(projectDir, env)
+  await ensureProject(root, projectDir)
+  await noteCurrent(root, { sid, transcript: input.transcript_path }, env)
+  const mode = indexerMode(cfg, env)
+  const startIndex = start ?? ((target) => spawnIndexer({ pluginRoot, root, sid: target, projectDir, env }))
+  const maybeIndex = async (meta, turns, min) => {
+    if (mode !== 'haiku' || !memoryOn(meta) || meta.forgotten || backingOff(meta)) return
+    if (indexable(meta, turns).length >= min) await startIndex(sid)
+  }
+
+  if (event === 'session-start') {
+    const turns = humanTurns(readTranscript(input.transcript_path))
+    let meta = await observe(root, sid, input, turns)
+    const source = input.source ?? 'startup'
+    let text = ''
+    if (source === 'compact') {
+      meta = await updateMeta(root, sid, (m) => Object.assign(m, { compacted: true, compactedAt: turns.length, ctx: freshCtx() }))
+      if (memoryOn(meta)) text = compactNote(meta, await readGraph(root, sid), turns)
+      await maybeIndex(meta, turns, 1)
+    } else {
+      // A resumed session gets its old context back; anything else starts with an empty one.
+      if (source !== 'resume') meta = await updateMeta(root, sid, (m) => Object.assign(m, { ctx: freshCtx() }))
+      if (memoryOn(meta)) text = startNote(await loadViews(root, sid), meta)
+    }
+    if (mode === 'haiku') await catchUp(root, sid, cfg, startIndex).catch(() => {})
+    if (Math.random() < 0.05) await sweepPointers(root).catch(() => {})
+    return context('SessionStart', text)
+  }
+
+  if (event === 'prompt') {
+    const prompt = String(input.prompt ?? '')
+    let meta = await observe(root, sid, input, undefined)
+    if (!memoryOn(meta) || meta.forgotten) return undefined
+    if (!Number.isInteger(meta.cid)) {
+      meta = await locked(root, async () => {
+        const m = await readMeta(root, sid)
+        m.cid ??= await cidFor(root, sid)
+        await writeMeta(root, sid, m)
+        return m
+      })
+    }
+    const c = meta.ctx ?? freshCtx()
+    const ctx = { shown: new Set(c.shown), listed: c.listed, toldSelf: c.toldSelf, hinted: new Set(c.hinted) }
+    const block = await blockFor({ root, sid, meta, prompt, cfg, ctx })
+    if (!block.text) return undefined
+    await updateMeta(root, sid, (m) => {
+      const cur = m.ctx ?? freshCtx()
+      m.ctx = {
+        shown: [...new Set([...cur.shown, ...block.ids])].slice(-400),
+        listed: cur.listed || block.listed,
+        toldSelf: cur.toldSelf || block.toldSelf,
+        hinted: [...new Set([...cur.hinted, ...block.hinted])]
+      }
+      m.stats = { ...m.stats, blocks: (m.stats?.blocks ?? 0) + 1, blockTokens: (m.stats?.blockTokens ?? 0) + estimateTokens(block.text) }
+      return m
+    })
+    return context('UserPromptSubmit', block.text)
+  }
+
+  const turns = humanTurns(readTranscript(input.transcript_path))
+  const meta = await observe(root, sid, input, turns)
+
+  if (event === 'stop') {
+    if (!memoryOn(meta) || meta.forgotten || mode === 'off') return undefined
+    if (mode === 'haiku') {
+      await maybeIndex(meta, turns, cfg.indexEveryTurns)
+      return undefined
+    }
+    // self: Claude saves its own turns. Never while a Stop hook already made it continue (no loops).
+    if (input.stop_hook_active) return undefined
+    const pending = indexable({ ...meta, indexedTurns: Math.max(meta.indexedTurns ?? 0, meta.askedThrough ?? 0) }, turns)
+    if (pending.length < cfg.indexEveryTurns) return undefined
+    const marked = await locked(root, async () => {
+      const m = await readMeta(root, sid)
+      m.cid ??= await cidFor(root, sid)
+      // Asked once: an ignored request is not repeated every turn (/context-graph:save asks again).
+      m.askedThrough = pending.at(-1).turn
+      await writeMeta(root, sid, m)
+      return m
+    })
+    return { decision: 'block', reason: selfIndexRequest(marked, await readGraph(root, sid), pending) }
+  }
+
+  if (event === 'pre-compact' || event === 'session-end') {
+    await maybeIndex(meta, turns, 1)
+    return undefined
+  }
+  return undefined
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "context-graph": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs"]
+    }
+  }
+}

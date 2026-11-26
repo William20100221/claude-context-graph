@@ -1,0 +1,15 @@
+{
+  "name": "context-graph-claude",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "context-graph for Claude Code: memory of past sessions as a Claude Code plugin (hooks, MCP server, skill, commands, subagent). Install it with /plugin; this file only runs the tests.",
+  "scripts": {
+    "test": "node --test test/*.test.js test/upstream/*.test.js",
+    "test:plugin": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

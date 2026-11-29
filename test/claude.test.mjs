@@ -66,6 +66,15 @@ test('transcript: human turns skip tool results, command plumbing, sidechains an
   assert.deepEqual(readTranscript(join(project, 'missing.jsonl')), [])
 })
 
+test('transcript: a prompt that comes after a reminder in the same message still counts', () => {
+  const entries = [
+    { type: 'user', message: { content: [{ type: 'text', text: '<system-reminder>The user opened src/app.js in the IDE.</system-reminder>' }, { type: 'text', text: 'Why does the build fail?' }] } },
+    { type: 'user', message: { content: '<system-reminder>Only a reminder</system-reminder>' } },
+    { type: 'user', message: { content: '<ide_selection>const a = 1</ide_selection>\nexplain this line' } }
+  ]
+  assert.deepEqual(humanTurns(entries).map((t) => t.text), ['Why does the build fail?', 'explain this line'])
+})
+
 test('first session: nothing to inject; remember saves topics with their turns verbatim', async () => {
   assert.equal(await runHook('session-start', input('sA', { source: 'startup' })), undefined)
   assert.equal(await runHook('prompt', input('sA', { prompt: 'hello' })), undefined)

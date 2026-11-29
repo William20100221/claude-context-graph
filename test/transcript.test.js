@@ -35,3 +35,12 @@ test('only typed messages are turns: tool results, plumbing, summaries, sidechai
   assert.equal(firstKey([]), undefined)
   assert.deepEqual(readTranscript(`${base}/missing.jsonl`), [])
 })
+
+test('a prompt that comes after a reminder in the same message still counts', () => {
+  const entries = [
+    { type: 'user', message: { content: [{ type: 'text', text: '<system-reminder>The user opened src/app.js in the IDE.</system-reminder>' }, { type: 'text', text: 'Why does the build fail?' }] } },
+    { type: 'user', message: { content: '<system-reminder>Only a reminder</system-reminder>' } },
+    { type: 'user', message: { content: '<ide_selection>const a = 1</ide_selection>\nexplain this line' } }
+  ]
+  assert.deepEqual(humanTurns(entries).map((t) => t.text), ['Why does the build fail?', 'explain this line'])
+})

@@ -30,6 +30,8 @@ export function readTranscript(path) {
 
 const PLUMBING = /^(?:<local-command-|<command-name>|<command-message>|<command-args>|<bash-input>|<bash-stdout>|<bash-stderr>|<system-reminder>|<user-prompt-submit-hook>|<task-notification>|\[Request interrupted|Caveat: The messages below were generated)/
 
+const REMINDERS = /<system-reminder>[\s\S]*?<\/system-reminder>|<ide_[a-z_]+>[\s\S]*?<\/ide_[a-z_]+>/g
+
 const textBlocks = (content) => (Array.isArray(content) ? content : [])
   .filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
 
@@ -40,7 +42,9 @@ export function humanText(entry) {
   let text
   if (typeof content === 'string') text = content
   else if (Array.isArray(content) && !content.some((b) => b?.type === 'tool_result')) text = textBlocks(content)
-  text = text?.trim()
+  // Claude Code can put reminders (an opened file, a changed todo list) in the same message as the
+  // prompt, before it: drop those, so the prompt itself still counts.
+  text = text?.replace(REMINDERS, '').trim()
   if (!text || PLUMBING.test(text) || text.startsWith(`[${SOURCE_KIND}]`)) return undefined
   return text
 }

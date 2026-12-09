@@ -11,14 +11,20 @@
  * session writes only its own files in it; what belongs to one machine (which session is current,
  * the lock, the indexer's notes) stays in `~/.claude/context-graph/shared-state/`.
  *
+ * In Cowork (#12), each task runs in a VM session whose home (`/sessions/<id>`) is thrown away when
+ * the task ends. What lasts is the folder the person connected, mounted at `~/mnt/<folder>`, so
+ * there a project's memory is kept in that folder: `<folder>/.claude/context-graph/` (with a
+ * .gitignore, so it is never committed). The session's own state stays in the home.
+ *
  * `CONTEXT_GRAPH_HOME` moves the local store (tests use it); `CONTEXT_GRAPH_PROJECT_FILES` names the
  * shared folder (default /mnt/project-files); `CONTEXT_GRAPH_SHARED=0`, or `"shareProjectMemory": false`
- * in a config file, keeps a thread's memory to itself.
+ * in a config file, keeps a thread's memory to itself; `CONTEXT_GRAPH_EPHEMERAL_HOME=1` (or `0`)
+ * says whether the home is thrown away after the session, as in Cowork.
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 
 export const DEFAULTS = Object.freeze({
   /**
@@ -93,21 +99,67 @@ export function sharedRoot(env = process.env) {
   return existsSync(files) ? join(files, '.context-graph') : undefined
 }
 
-/** The memory folder a session in `dir` uses: the project's shared one in a Claude project thread, else its own. */
+const userHome = (env) => env.HOME || env.USERPROFILE || homedir()
+
+/** Whether this session's home is thrown away when it ends: a Cowork task's VM session (#12). */
+export function ephemeralHome(env = process.env) {
+  if (env.CONTEXT_GRAPH_EPHEMERAL_HOME === '1') return true
+  if (env.CONTEXT_GRAPH_EPHEMERAL_HOME === '0') return false
+  return /^\/sessions\/[^/]+\/?$/.test(userHome(env)) && existsSync('/opt/cowork')
+}
+
+/**
+ * In a session whose home is thrown away: the folder `dir` lasts in when it is inside one the person
+ * connected (`~/mnt/<folder>`), as `{ folder, name }`; not the scratch `outputs` or `uploads`.
+ */
+export function lastingFolder(dir, env = process.env) {
+  if (!dir) return undefined
+  const mounts = join(userHome(env), 'mnt')
+  const rel = relative(mounts, resolve(String(dir)))
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined
+  const name = rel.split(/[\\/]/)[0]
+  if (name === 'outputs' || name === 'uploads') return undefined
+  return { folder: resolve(String(dir)), name }
+}
+
+/**
+ * The memory folder a session in `dir` uses: the project's shared one in a Claude project thread;
+ * in Cowork, inside the connected folder it works in; else its own under the home.
+ */
 export function memoryRoot(dir, env = process.env, cfg) {
   const shared = (cfg?.shareProjectMemory ?? true) ? sharedRoot(env) : undefined
-  return shared ?? projectRoot(dir, env)
+  if (shared) return shared
+  const lasting = ephemeralHome(env) ? lastingFolder(dir, env) : undefined
+  return lasting ? join(lasting.folder, '.claude', 'context-graph') : projectRoot(dir, env)
 }
 
 export const isShared = (root, env = process.env) => Boolean(root) && root === sharedRoot(env)
 
+const inside = (path, dir) => {
+  const rel = relative(resolve(dir), resolve(path))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
 /**
  * What belongs to this machine, not to the memory: which session the hooks saw last, the
- * indexer's notes, its log. Inside the memory folder on a computer; on the machine itself for a
- * shared memory, which other machines write too.
+ * indexer's notes, its log. Inside the memory folder when that is under the local home; on the
+ * machine otherwise: a Claude project's shared memory, which other machines write too, or a Cowork
+ * folder's (#12).
  */
 export function stateDir(root, env = process.env) {
-  return isShared(root, env) ? join(home(env), 'shared-state', createHash('sha1').update(root).digest('hex').slice(0, 10)) : join(root, 'state')
+  return inside(root, home(env)) && !isShared(root, env) ? join(root, 'state') : join(home(env), 'shared-state', createHash('sha1').update(root).digest('hex').slice(0, 10))
+}
+
+/**
+ * Where memory is, said for a person: in Cowork, the connected folder's name and the path inside it
+ * (the VM's own path means nothing on their computer); `lasts` is false when it ends with the session.
+ */
+export function placeOf(path, env = process.env) {
+  if (!ephemeralHome(env)) return { text: path, lasts: true }
+  const lasting = lastingFolder(path, env)
+  if (!lasting) return { text: path, lasts: false }
+  const rel = relative(join(userHome(env), 'mnt', lasting.name), resolve(path)).replace(/\\/g, '/')
+  return { text: `${lasting.name}/${rel} (in the folder you connected)`, lasts: true }
 }
 
 function readJsonSync(path) {

@@ -19,7 +19,7 @@ import { join, resolve } from 'node:path'
 import { memoryOn, sharedOn } from './core/chat.js'
 import { emptyGraph } from './core/graph.js'
 import { renderMap } from './core/render.js'
-import { loadConfig, memoryRoot } from './config.js'
+import { loadConfig, memoryRoot, placeOf } from './config.js'
 import { currentSid, sidOfChat } from './current.js'
 import { chooseIndexer, findClaude, indexLogPath, indexSession, readIndexerState } from './indexer.js'
 import { indexable, loadViews } from './memory.js'
@@ -57,12 +57,14 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       let topics = 0
       for (const s of sessions) topics += Object.keys((await readGraph(root, s.sid)).nodes).length
       const choice = chooseIndexer(cfg, env, readIndexerState(root, env))
+      const place = placeOf(root, env)
       const kept = sessions.reduce((n, s) => n + (s.meta.archive?.turns ?? 0), 0)
       const keptTokens = sessions.reduce((n, s) => n + (s.meta.archive?.tokens ?? 0), 0)
       const lines = [
         `context-graph memory for ${projectDir}`,
-        `${plural(sessions.filter((s) => Number.isInteger(s.meta.cid)).length, 'session')}, ${plural(topics, 'topic')}, ${plural(kept, 'turn')} kept word for word (about ${keptTokens} tokens) · stored in ${root}`
+        `${plural(sessions.filter((s) => Number.isInteger(s.meta.cid)).length, 'session')}, ${plural(topics, 'topic')}, ${plural(kept, 'turn')} kept word for word (about ${keptTokens} tokens) · stored in ${place.text}`
       ]
+      if (!place.lasts) lines.push('Warning: this session\'s home is thrown away when it ends (a Cowork task with no folder of yours to work in), so this memory lasts only until then. Connect a folder and work in it to keep memory.')
       if (meta) {
         const turns = await turnsOf(meta)
         const flags = [memoryOn(meta) ? 'memory on' : 'memory off', sharedOn(meta) ? 'shared' : 'private'].join(', ')
@@ -104,7 +106,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       const empty = r.topics === 0 ? ' Nothing is indexed yet, so it is empty for now.' : ''
       if (r.opened) return `Memory map of ${what} opened in your browser: ${r.file}${empty}`
       if (r.shared) return `Memory map of ${what} saved in this Claude project's files: ${r.file} (open it from the project's files; it is redrawn after indexing).${empty}`
-      return `Memory map of ${what} saved: ${r.file} (open this file in a browser).${empty}`
+      return `Memory map of ${what} saved: ${placeOf(r.file, env).text} (open this file in a browser).${empty}`
     }
     case 'find': {
       const { search } = await import('./tools.js')

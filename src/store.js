@@ -114,6 +114,9 @@ export const sessionDir = (root, sid) => join(root, 'sessions', safe(sid))
 export async function ensureProject(root, projectDir) {
   const file = join(root, 'project.json')
   if (!existsSync(file)) await writeJson(file, { path: projectDir, createdAt: new Date().toISOString() })
+  // Memory kept inside a project folder (Cowork, #12) is never committed by accident.
+  const ignore = join(root, '.gitignore')
+  if (!existsSync(ignore)) await writeFile(ignore, '# context-graph memory: kept out of git\n*\n', 'utf8').catch(() => {})
 }
 
 export async function readMeta(root, sid) {

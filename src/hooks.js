@@ -21,8 +21,9 @@ import { loadConfig, memoryRoot, projectDirOf } from './config.js'
 import { noteCurrent, sweepPointers } from './current.js'
 import { CHILD_ENV, chooseIndexer, indexSession, readIndexerState, spawnIndexer } from './indexer.js'
 import { blockFor, inGap, indexable, loadViews, sameLine, startNote } from './memory.js'
-import { assignCid, ensureProject, listSessions, locked, readGraph, readMeta, settleCid, updateMeta, writeMeta } from './store.js'
-import { firstKey, promptTurnText, titleOf } from './transcript.js'
+import { addToContext, charge, credit, endTurn, usedTopics } from './savings.js'
+import { assignCid, ensureProject, listSessions, locked, readGraph, readMeta, sessionWithCid, settleCid, updateMeta, writeMeta } from './store.js'
+import { firstKey, promptTurnText, readTranscript, titleOf, turnsWithAnswers } from './transcript.js'
 import { noteAnswer, noteNonTurn, notePrompt, promptTurns } from './turns.js'
 
 const context = (hookEventName, additionalContext) => (additionalContext ? { hookSpecificOutput: { hookEventName, additionalContext } } : undefined)
@@ -139,6 +140,49 @@ async function catchUp(root, sid, cfg, start) {
   }
 }
 
+/** Memory text added to the session's context: counted as sent, and as held from now on (#8). */
+const sentMemory = (root, sid, text) => updateMeta(root, sid, (m) => {
+  const tokens = estimateTokens(text)
+  charge(m, { sent: tokens })
+  return addToContext(m, tokens)
+})
+
+/**
+ * The ledger at the end of a turn (#8): the requests the turn made re-read the memory in context;
+ * an answer that used a topic shown with its prompt credits that topic's session.
+ */
+async function account(root, sid, input, entries) {
+  const meta = await readMeta(root, sid)
+  if (!meta) return
+  const last = entries.length > 0 ? turnsWithAnswers(entries).at(-1) : undefined
+  const given = typeof input.last_assistant_message === 'string' ? input.last_assistant_message.trim() : ''
+  const answer = given || last?.final || ''
+  const pending = meta.ctx?.pending
+  const sources = []
+  if (pending?.ids?.length && answer) {
+    const sessions = await listSessions(root)
+    const byCid = new Map()
+    for (const id of pending.ids) {
+      const m = /^c(\d+)(n\d+)$/.exec(id)
+      if (!m) continue
+      if (!byCid.has(Number(m[1]))) byCid.set(Number(m[1]), [])
+      byCid.get(Number(m[1])).push(m[2])
+    }
+    for (const [cid, nids] of byCid) {
+      const source = await sessionWithCid(root, cid, sessions)
+      if (!source || source.sid === sid) continue
+      const graph = await readGraph(root, source.sid)
+      if (usedTopics(answer, pending.prompt ?? '', nids.map((nid) => ({ node: graph.nodes[nid] }))).length > 0) sources.push(source.meta)
+    }
+  }
+  await updateMeta(root, sid, (m) => {
+    for (const source of sources) credit(m, source)
+    endTurn(m, (last?.calls ?? 0) + 1)
+    if (m.ctx) delete m.ctx.pending
+    return m
+  })
+}
+
 /**
  * @param event 'session-start' | 'prompt' | 'stop' | 'pre-compact' | 'session-end'
  * @param input the hook's stdin JSON
@@ -157,11 +201,11 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
   const spawnFor = start ?? ((target) => spawnIndexer({ pluginRoot, root, sid: target, projectDir, env }))
   // Local indexing takes milliseconds, so it runs right here: nothing waits on a background process
   // that a cloud container may stop.
-  const startIndex = mode === 'local' ? (target) => indexSession({ root, sid: target, cfg, mode: 'local', all: true, env }).catch(() => {}) : spawnFor
+  const startIndex = mode === 'local' ? (target, entries) => indexSession({ root, sid: target, cfg, mode: 'local', all: true, env, entries }).catch(() => {}) : spawnFor
   const indexing = mode === 'haiku' || mode === 'local'
-  const maybeIndex = async (meta, turns, min) => {
+  const maybeIndex = async (meta, turns, min, entries) => {
     if (!indexing || !memoryOn(meta) || meta.forgotten || backingOff(meta)) return
-    if (indexable(meta, turns).length >= (mode === 'local' ? 1 : min)) await startIndex(sid)
+    if (indexable(meta, turns).length >= (mode === 'local' ? 1 : min)) await startIndex(sid, entries && entries.length > 0 ? entries : undefined)
   }
   const turnsNow = () => promptTurns(root, sid, input.transcript_path)
 
@@ -179,6 +223,7 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
       if (source !== 'resume') meta = await updateMeta(root, sid, (m) => Object.assign(m, { ctx: freshCtx() }))
       if (memoryOn(meta)) text = startNote(await loadViews(root, sid), meta)
     }
+    if (text) await sentMemory(root, sid, text)
     if (indexing) await catchUp(root, sid, cfg, startIndex).catch(() => {})
     if (Math.random() < 0.05) await sweepPointers(root, undefined, env).catch(() => {})
     return context('SessionStart', text)
@@ -213,13 +258,18 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
       if (m.renumbered) m.renumbered.told = true
       const cur = m.ctx ?? freshCtx()
       m.ctx = {
+        ...cur,
         shown: [...new Set([...cur.shown, ...block.ids])].slice(-400),
         listed: cur.listed || block.listed,
         toldSelf: cur.toldSelf || block.toldSelf,
-        hinted: [...new Set([...cur.hinted, ...block.hinted])]
+        hinted: [...new Set([...cur.hinted, ...block.hinted])],
+        // What the answer is checked against at Stop: did it use a topic shown here? (#8)
+        pending: { ids: block.ids.slice(0, 40), prompt: prompt.slice(0, 2000) }
       }
-      m.stats = { ...m.stats, blocks: (m.stats?.blocks ?? 0) + 1, blockTokens: (m.stats?.blockTokens ?? 0) + estimateTokens(block.text) }
-      return m
+      const tokens = estimateTokens(block.text)
+      m.stats = { ...m.stats, blocks: (m.stats?.blocks ?? 0) + 1, blockTokens: (m.stats?.blockTokens ?? 0) + tokens }
+      charge(m, { sent: tokens })
+      return addToContext(m, tokens)
     })
     return context('UserPromptSubmit', block.text)
   }
@@ -229,13 +279,16 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
     const before = await readMeta(root, sid)
     if (before && memoryOn(before) && !before.forgotten) await noteAnswer(root, sid, input.last_assistant_message).catch(() => {})
   }
-  const turns = await turnsNow()
+  // Read once: the turns, the ledger and local indexing all use it.
+  const entries = readTranscript(input.transcript_path)
+  const turns = await promptTurns(root, sid, input.transcript_path, entries)
   const meta = await observe(root, sid, input, turns)
 
   if (event === 'stop') {
+    if (memoryOn(meta) && !meta.forgotten) await account(root, sid, input, entries).catch(() => {})
     if (!memoryOn(meta) || meta.forgotten || mode === 'off') return undefined
     if (indexing) {
-      await maybeIndex(meta, turns, cfg.indexEveryTurns)
+      await maybeIndex(meta, turns, cfg.indexEveryTurns, entries)
       return undefined
     }
     // self: Claude saves its own turns. Never while a Stop hook already made it continue (no loops).

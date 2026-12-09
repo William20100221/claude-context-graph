@@ -138,7 +138,7 @@ test('the plugin files are complete and consistent', () => {
   assert.equal(manifest.version, pkg.version)
   const hooks = JSON.parse(readFileSync(join(plugin, 'hooks', 'hooks.json'), 'utf8')).hooks
   assert.deepEqual(Object.keys(hooks).sort(), ['PreCompact', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'])
-  for (const command of ['status', 'map', 'find', 'save', 'off', 'on', 'private', 'share', 'forget', 'promote']) {
+  for (const command of ['status', 'stats', 'map', 'find', 'save', 'off', 'on', 'private', 'share', 'forget', 'promote']) {
     const text = readFileSync(join(plugin, 'commands', `${command}.md`), 'utf8')
     assert.match(text, /^---\ndescription: /)
   }

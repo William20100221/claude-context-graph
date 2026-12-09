@@ -20,7 +20,7 @@
 import { STOPWORDS, sliceChars } from './core/text.js'
 
 /** Caps: topics per turn of each kind, and per call. */
-export const LOCAL_LIMITS = { files: 6, commands: 3, sentences: 3, perCall: 400 }
+export const LOCAL_LIMITS = { files: 6, commands: 3, sentences: 4, perCall: 400 }
 
 const flat = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
 const clip = (text, max) => {
@@ -128,7 +128,26 @@ const DONE = /^(?:fixed|added|removed|renamed|moved|replaced|switched|changed|up
 const FACT = /\b(?:i (?:prefer|always|usually|never|use|am|work|study|live|teach|run|own|have)\b|i'm (?:a|an|using|working|studying|learning|building|in|on|at)\b|my (?:name|setup|project|goal|school|job|laptop|computer|pc|os|stack|course|class|teacher|deadline|budget|team|repo|app|website|screen|phone|machine)\b|we (?:use|prefer|always|never)\b|our (?:app|repo|stack|team|project|setup|server|database|api|users)\b)/i
 const TASK = /\b(?:todo|to-do|next steps?|remind me|(?:i|we|you) (?:still )?need to|still need|later (?:i|we)(?:'ll| will)|plan is to|left to do|not (?:yet )?done|follow[- ]up|remaining|still open|waiting on)\b/i
 
+/**
+ * A sentence of an answer that pins something down: a file, a command or identifier, or a number
+ * with a unit ("expire after 7 days", "from 2.1 s to 40 ms", "keyed on pnpm-lock.yaml").
+ */
+const CONCRETE = /`[^`\n]+`|(?:[\w.-]+\/)+[\w.-]+|\b[\w-]+\.(?:js|mjs|ts|tsx|py|json|ya?ml|toml|md|sql|css|html|sh|env|lock)\b|\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b|\b[a-z]+[A-Z]\w*\b|\b\d+(?:\.\d+)?\s?(?:ms|s|sec|seconds?|minutes?|hours?|days?|weeks?|months?|years?|%|kb|mb|gb|tb|px|rows|requests|users|tokens|x)\b/i
+
 const isQuestion = (text) => /[?？]\s*$/.test(text.trim()) || /^(?:how|what|why|when|where|which|who|can|could|should|is|are|do|does|did|explain|help|tell me)\b/i.test(text.trim())
+
+/** Verbs a request starts with ("Move session storage to Redis", "please add …"). */
+const ASK = /^(?:please |pls |now |then |ok,? |also,? |and )?(?:add|fix|move|make|create|write|set|update|remove|delete|drop|change|implement|build|refactor|explain|find|check|run|deploy|test|use|rename|show|tell|help|investigate|debug|migrate|install|configure|upgrade|replace|split|merge|review|document|optimi[sz]e|speed up|clean up|look into|figure out|switch|convert|port|release|publish|ship|can you|could you|would you)\b/i
+
+/**
+ * The sentence of a prompt that asks for something: people often give context first ("Our sessions
+ * live in Postgres and the table is huge. Move them to Redis."). The first question or request,
+ * else the first sentence.
+ */
+export function askOf(prompt) {
+  const all = sentences(prompt)
+  return all.find((s) => isQuestion(s) || ASK.test(s)) ?? all[0] ?? clip(prompt, 200)
+}
 
 /** Commands worth remembering: tests, builds, installs, releases, commits, pull requests, issues. */
 const NOTABLE = [
@@ -255,7 +274,7 @@ export function localIndex({ turns, graph = { nodes: {} }, meta = {}, cwd } = {}
   let firstLead
   for (const t of turns) {
     const prompt = String(t.user ?? '')
-    const lead = sentences(prompt)[0] ?? clip(prompt, 200)
+    const lead = askOf(prompt)
     firstLead ??= wordCount(labelOf(prompt)) >= 2 ? lead : undefined
     const answerText = t.final || t.assistant || ''
     const answer = answerLead(answerText)
@@ -292,18 +311,23 @@ export function localIndex({ turns, graph = { nodes: {} }, meta = {}, cwd } = {}
       }
     }
 
-    // Decisions, facts and tasks the turn states.
+    // Decisions, facts and tasks the turn states: what the person says first, then Claude's
+    // decisions, then the facts its answer pins down (files, identifiers, numbers), then tasks.
     let said = 0
-    const fromUser = sentences(prompt).map((s) => ({ s, user: true }))
-    const fromAnswer = sentences(answerText).map((s) => ({ s, user: false }))
-    for (const { s, user } of [...fromUser, ...fromAnswer]) {
+    const classify = (s, user) => {
+      if (MEMORY_IDS.test(s) || NARRATION.test(s)) return undefined
+      if (user && FACT.test(s)) return { kind: 'fact', rank: 0 }
+      if (DECISION.test(s) || (!user && DONE.test(s))) return { kind: 'decision', rank: user ? 0 : 1 }
+      if (!user && CONCRETE.test(s) && s !== answer) return { kind: 'fact', rank: 2 }
+      if (TASK.test(s)) return { kind: 'task', rank: 3 }
+      return undefined
+    }
+    const candidates = [...sentences(prompt).map((s) => ({ s, user: true })), ...sentences(answerText).map((s) => ({ s, user: false }))]
+      .map((c, i) => ({ ...c, i, ...classify(c.s, c.user) }))
+      .filter((c) => c.kind)
+      .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    for (const { s, kind } of candidates) {
       if (said >= LOCAL_LIMITS.sentences) break
-      if (MEMORY_IDS.test(s) || NARRATION.test(s)) continue
-      let kind
-      if (user && FACT.test(s)) kind = 'fact'
-      else if (DECISION.test(s) || (!user && DONE.test(s))) kind = 'decision'
-      else if (TASK.test(s)) kind = 'task'
-      if (!kind) continue
       const sl = labelOf(s)
       if (wordCount(sl) < 2) continue
       if (keyOf(sl) === keyOf(label)) {

@@ -86,7 +86,12 @@ export function formatTopicSource(view, msgs, node, maxTokens) {
   const messages = sourceMessages(msgs, node)
   if (messages.length === 0) return ''
   const budgets = shares(messages.map((m) => estimateTokens(m.text) + 12), maxTokens)
-  return formatSource(messages, { budgets, turnId: (t) => `c${view.cid}t${t}` })
+  const text = formatSource(messages, { budgets, turnId: (t) => `c${view.cid}t${t}` })
+  // A topic drawn from more turns than shown (a file changed many times): name the others, so the
+  // first one, often where it was set up, is one recall away.
+  const shown = new Set(messages.map((m) => m.turn))
+  const others = [...(node.refs ?? [])].sort((a, b) => a - b).filter((t) => !shown.has(t) && msgs.t?.[String(t)])
+  return others.length > 0 ? `${text}\n\n(also from ${others.map((t) => `c${view.cid}t${t}`).join(', ')}: recall one for that turn)` : text
 }
 
 const TOPIC_ID = /^\s*- (c\d+n\d+) /gm

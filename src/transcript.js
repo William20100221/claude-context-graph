@@ -108,7 +108,7 @@ const fileOf = (input) => [input?.file_path, input?.notebook_path, input?.path].
  * reads, commands }]. `assistant` is all the text Claude wrote (tool calls and thinking left out),
  * `final` the text after its last tool call (the answer the turn ends with), `tools` the names of
  * the tools it used, `files` the files it changed, `reads` the files it only read, `commands` the
- * shell commands it ran (each capped at 2,000 characters).
+ * shell commands it ran (each capped at 2,000 characters), `calls` how many tool calls it made.
  */
 export function turnsWithAnswers(entries) {
   const turns = humanTurns(entries)
@@ -119,6 +119,7 @@ export function turnsWithAnswers(entries) {
     const files = []
     const reads = []
     const commands = []
+    let calls = 0
     let final = []
     const push = (list, value) => { if (!list.includes(value)) list.push(value) }
     for (const entry of entries.slice(t.index + 1, end)) {
@@ -133,6 +134,7 @@ export function turnsWithAnswers(entries) {
             said.push(b.text.trim())
             final.push(b.text.trim())
           } else if (b?.type === 'tool_use' && typeof b.name === 'string') {
+            calls++
             push(tools, b.name)
             final = []
             const file = fileOf(b.input)
@@ -144,7 +146,7 @@ export function turnsWithAnswers(entries) {
       }
     }
     const answer = said.join('\n\n').trim()
-    return { turn: t.turn, at: t.at, uuid: t.uuid, user: t.text, assistant: answer, final: final.join('\n\n').trim() || said.at(-1) || '', tools, files: files.slice(0, 40), reads: reads.filter((f) => !files.includes(f)).slice(0, 40), commands: commands.slice(0, 40) }
+    return { turn: t.turn, at: t.at, uuid: t.uuid, user: t.text, assistant: answer, final: final.join('\n\n').trim() || said.at(-1) || '', tools, files: files.slice(0, 40), reads: reads.filter((f) => !files.includes(f)).slice(0, 40), commands: commands.slice(0, 40), calls }
   })
 }
 

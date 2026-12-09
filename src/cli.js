@@ -3,6 +3,7 @@
  * usable from a terminal inside a project folder.
  *
  *   status              what is stored, this session's state, how indexing runs, the last error
+ *   stats               tokens memory saved and cost, for this session and the project (#8)
  *   map                 every session with its best-connected topics
  *   find <words>        topics matching the words
  *   recall <id>         what the recall tool returns for an id
@@ -83,6 +84,11 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       }
       lines.push('Settings: ~/.claude/context-graph/config.json or <project>/.claude/context-graph.json')
       return lines.join('\n')
+    }
+    case 'stats': {
+      const { savingsReport } = await import('./savings.js')
+      const sessions = (await listSessions(root)).filter((s) => !s.meta.forgotten)
+      return [`context-graph savings for ${projectDir}`, savingsReport(sessions, meta)].join('\n')
     }
     case 'map': {
       const views = (await loadViews(root, sid)).filter((v) => Object.keys(v.graph.nodes).length > 0)
@@ -177,6 +183,6 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
     case 'where':
       return sid ? sessionDir(root, sid) : root
     default:
-      return `Unknown command "${command}". Commands: status, map, find, recall, save, off, on, private, share, forget.`
+      return `Unknown command "${command}". Commands: status, stats, map, find, recall, save, off, on, private, share, forget.`
   }
 }

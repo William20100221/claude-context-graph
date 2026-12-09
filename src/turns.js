@@ -110,7 +110,7 @@ export function journalTurns(lines) {
   return [...byTurn.values()].sort((a, b) => a.turn - b.turn)
 }
 
-const empty = (t) => ({ turn: t.turn, at: t.at, uuid: undefined, user: t.user, assistant: t.answer, final: t.answer, tools: [], files: [], reads: [], commands: [] })
+const empty = (t) => ({ turn: t.turn, at: t.at, uuid: undefined, user: t.user, assistant: t.answer, final: t.answer, tools: [], files: [], reads: [], commands: [], calls: 0 })
 
 /**
  * Give transcript turns the answers the journal has and the file does not yet (#10): the newest
@@ -138,20 +138,20 @@ export function withJournal(turns, jturns) {
 
 const hasTranscript = (path) => Boolean(path) && existsSync(path)
 
-/** The session's turns as the hooks count them: [{ turn, text, at, uuid }]. */
-export async function promptTurns(root, sid, transcriptPath) {
-  if (hasTranscript(transcriptPath)) {
-    const turns = humanTurns(readTranscript(transcriptPath))
+/** The session's turns as the hooks count them: [{ turn, text, at, uuid }]. `entries`: the transcript, when already read. */
+export async function promptTurns(root, sid, transcriptPath, entries) {
+  if (entries || hasTranscript(transcriptPath)) {
+    const turns = humanTurns(entries ?? readTranscript(transcriptPath))
     if (turns.length > 0) return turns
   }
   return journalTurns(await readJournal(root, sid)).map((t) => ({ turn: t.turn, text: t.user, at: t.at, uuid: undefined }))
 }
 
 /** The session's turns with Claude's answers, for indexing and the archive (see turnsWithAnswers). */
-export async function answerTurns(root, sid, transcriptPath) {
+export async function answerTurns(root, sid, transcriptPath, entries) {
   const jturns = journalTurns(await readJournal(root, sid))
-  if (hasTranscript(transcriptPath)) {
-    const turns = turnsWithAnswers(readTranscript(transcriptPath))
+  if (entries || hasTranscript(transcriptPath)) {
+    const turns = turnsWithAnswers(entries ?? readTranscript(transcriptPath))
     if (turns.length > 0) return withJournal(turns, jturns)
   }
   return jturns.map(empty)

@@ -23,6 +23,7 @@ import { mergeDelta } from './core/graph.js'
 import { mergeParts } from './core/labels.js'
 import { isShared, stateDir } from './config.js'
 import { localIndex } from './local-indexer.js'
+import { charge } from './savings.js'
 import { inGap, indexable } from './memory.js'
 import { redactSecrets } from './redact.js'
 import { memoryOn } from './core/chat.js'
@@ -252,11 +253,11 @@ async function workspaceSubjects(root, sid) {
  * 'local' (no model). In `auto`, a model call that fails to sign in switches to local at once,
  * for this span and for a day after (#4).
  */
-export async function indexSession({ root, sid, cfg, call, now = () => new Date().toISOString(), all = false, env = process.env, mode }) {
+export async function indexSession({ root, sid, cfg, call, now = () => new Date().toISOString(), all = false, env = process.env, mode, entries }) {
   return withIndexLock(root, sid, cfg, async () => {
     const meta = await readMeta(root, sid)
     if (!meta || meta.forgotten) return { skipped: 'no memory for this session' }
-    const turns = await answerTurns(root, sid, meta.transcript)
+    const turns = await answerTurns(root, sid, meta.transcript, entries)
     if (turns.length === 0) return { skipped: meta.transcript ? 'no turns in the transcript yet' : 'transcript not found' }
     if (cfg.keepSources && !meta.archive) {
       await locked(root, async () => {
@@ -356,6 +357,7 @@ async function indexSpan({ root, sid, cfg, call, now, pending, mode, env, fallba
   const turnOf = (i) => span[i]?.turn
   return commit({
     root, sid, cfg, now, pending, lastTurn, parsed,
+    cost: { indexIn: estimateTokens(prompt), indexOut: estimateTokens(answer) },
     refsOf: (list) => list.map(turnOf).filter(Number.isInteger),
     partsOf: (parts) => parts.map((p) => ({ from: turnOf(p.msgs[0]), to: turnOf(p.msgs[1]), type: p.type, about: p.about })).filter((p) => Number.isInteger(p.from) && Number.isInteger(p.to)),
     mode: 'haiku'
@@ -363,7 +365,7 @@ async function indexSpan({ root, sid, cfg, call, now, pending, mode, env, fallba
 }
 
 /** Merge an indexer's answer under the lock: sources first, then the graph that points at them, then the position. */
-async function commit({ root, sid, cfg, now, pending, lastTurn, parsed, refsOf, partsOf, mode }) {
+async function commit({ root, sid, cfg, now, pending, lastTurn, parsed, refsOf, partsOf, mode, cost }) {
   const at = now()
   return locked(root, async () => {
     // Read again under the lock: a remember call may have written meanwhile.
@@ -385,6 +387,7 @@ async function commit({ root, sid, cfg, now, pending, lastTurn, parsed, refsOf, 
     meta.builtAt = at
     meta.indexedBy = mode
     meta.stats = { ...meta.stats, builds: (meta.stats?.builds ?? 0) + 1 }
+    if (cost) charge(meta, cost)
     delete meta.lastError
     meta.failures = 0
     await writeMeta(root, sid, meta)

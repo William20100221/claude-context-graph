@@ -12,7 +12,10 @@ import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
 export const DEFAULTS = Object.freeze({
-  /** auto: a background `claude -p` (Haiku) when the CLI is found, else ask Claude itself; haiku; self; off. */
+  /**
+   * auto: a background `claude -p` (Haiku) where it can run, else `local`; haiku; local (no model,
+   * topics read from the turns); self (Claude saves its own turns with the remember tool); off.
+   */
   indexer: 'auto',
   /** Model the background indexer runs on. */
   model: 'haiku',
@@ -44,6 +47,8 @@ export const DEFAULTS = Object.freeze({
   /** Store the cited turns word for word, so recall works after Claude Code deletes old transcripts. */
   keepSources: true
 })
+
+export const INDEXERS = ['auto', 'haiku', 'local', 'self', 'off']
 
 export const home = (env = process.env) => env.CONTEXT_GRAPH_HOME || join(homedir(), '.claude', 'context-graph')
 
@@ -88,7 +93,7 @@ export function loadConfig(projectDir, env = process.env) {
       if (key === 'indexCommand' ? Array.isArray(value) && value.every((v) => typeof v === 'string') && value.length > 0 : typeof value === want) out[key] = value
     }
   }
-  if (!['auto', 'haiku', 'self', 'off'].includes(out.indexer)) out.indexer = DEFAULTS.indexer
+  if (!INDEXERS.includes(out.indexer)) out.indexer = DEFAULTS.indexer
   return out
 }
 

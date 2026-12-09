@@ -35,6 +35,38 @@ const REMINDERS = /<system-reminder>[\s\S]*?<\/system-reminder>|<ide_[a-z_]+>[\s
 const textBlocks = (content) => (Array.isArray(content) ? content : [])
   .filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
 
+/**
+ * Wrappers a Claude project thread puts around every message (#11). Only the person's words in
+ * them count: the bodies of `<message>` (the ones marked trigger="true" when any are), `<cited>`
+ * and `<note>`. A wrapper with no such body (an event, a reminder) is no prompt at all.
+ */
+const WRAPPERS = new Set(['wake', 'coordinator-relay', 'relay', 'thread-relay', 'session-context', 'forwarded_user_turns'])
+const WRAPPER_OPEN = /^\s*<([a-z][\w-]*)\b[^>]*>/i
+const BODY = /<(message|cited|note)\b([^>]*)>([\s\S]*?)<\/\1>/g
+const ENTITIES = { '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&apos;': "'", '&amp;': '&' }
+const unescapeXml = (text) => text.replace(/&(?:lt|gt|quot|#39|apos|amp);/g, (m) => ENTITIES[m])
+
+/** What the person wrote in a prompt: the prompt itself, or the words inside a thread's wrapper. */
+export function promptText(raw) {
+  const text = String(raw ?? '')
+  const open = WRAPPER_OPEN.exec(text)
+  if (!open || !WRAPPERS.has(open[1].toLowerCase())) return text
+  const bodies = [...text.matchAll(BODY)].map((m) => ({ tag: m[1], trigger: /\btrigger\s*=\s*["']true["']/.test(m[2]), text: unescapeXml(m[3]).trim() })).filter((b) => b.text)
+  const triggered = bodies.filter((b) => b.tag === 'message' && b.trigger)
+  const keep = triggered.length > 0 ? [...triggered, ...bodies.filter((b) => b.tag !== 'message')] : bodies
+  return keep.map((b) => b.text).join('\n\n')
+}
+
+/** Slash commands typed as a prompt ("/context-graph:status", "/clear"): plumbing, never a turn. */
+const SLASH = /^\/[a-z][\w-]*(?::[\w-]+)?(?:\s|$)/i
+
+/** A prompt's own words as a turn holds them, or undefined when it is not a typed message (#11). */
+export function promptTurnText(raw) {
+  const text = promptText(String(raw ?? '').replace(REMINDERS, '').trim()).replace(REMINDERS, '').trim()
+  if (!text || PLUMBING.test(text) || SLASH.test(text) || text.startsWith(`[${SOURCE_KIND}]`)) return undefined
+  return text
+}
+
 /** The person's own words in a transcript entry, or undefined when the entry is not a typed message. */
 export function humanText(entry) {
   if (entry?.type !== 'user' || entry.isMeta || entry.isCompactSummary || entry.isSidechain || entry.toolUseResult !== undefined) return undefined
@@ -46,6 +78,9 @@ export function humanText(entry) {
   // prompt, before it: drop those, so the prompt itself still counts.
   text = text?.replace(REMINDERS, '').trim()
   if (!text || PLUMBING.test(text) || text.startsWith(`[${SOURCE_KIND}]`)) return undefined
+  // A thread's wrapper holds the person's words; one that holds none is not a turn (#11).
+  text = promptText(text).trim()
+  if (!text || PLUMBING.test(text)) return undefined
   return text
 }
 
@@ -61,9 +96,19 @@ export function humanTurns(entries) {
 
 const resultText = (block) => (typeof block?.content === 'string' ? block.content : textBlocks(block?.content))
 
+/** Tools that change the file they name (Claude Code's own, and MCP file tools by their verb). */
+const CHANGES_FILE = /^(?:Edit|MultiEdit|Write|NotebookEdit)$|(?:^|_|-)(?:write|edit|create|patch|replace|insert|append|move|rename|delete)(?:_|-|$)/i
+const READS_FILE = /^Read$|(?:^|_|-)(?:read|view)_?file(?:_|-|$)/i
+
+/** The file a tool call names, if any. */
+const fileOf = (input) => [input?.file_path, input?.notebook_path, input?.path].find((p) => typeof p === 'string' && p.trim() && p.length < 400)
+
 /**
- * Every turn with Claude's visible answer: [{ turn, at, user, assistant, tools }]. `assistant` is
- * the text Claude wrote (tool calls and thinking left out), `tools` the names of the tools it used.
+ * Every turn with Claude's visible answer: [{ turn, at, uuid, user, assistant, final, tools, files,
+ * reads, commands }]. `assistant` is all the text Claude wrote (tool calls and thinking left out),
+ * `final` the text after its last tool call (the answer the turn ends with), `tools` the names of
+ * the tools it used, `files` the files it changed, `reads` the files it only read, `commands` the
+ * shell commands it ran (each capped at 2,000 characters).
  */
 export function turnsWithAnswers(entries) {
   const turns = humanTurns(entries)
@@ -71,17 +116,35 @@ export function turnsWithAnswers(entries) {
     const end = turns[i + 1]?.index ?? entries.length
     const said = []
     const tools = []
+    const files = []
+    const reads = []
+    const commands = []
+    let final = []
+    const push = (list, value) => { if (!list.includes(value)) list.push(value) }
     for (const entry of entries.slice(t.index + 1, end)) {
       if (entry?.isSidechain || entry?.type !== 'assistant') continue
       const content = entry.message?.content
-      if (typeof content === 'string') said.push(content)
-      else if (Array.isArray(content)) {
-        const text = textBlocks(content).trim()
-        if (text) said.push(text)
-        for (const b of content) if (b?.type === 'tool_use' && typeof b.name === 'string' && !tools.includes(b.name)) tools.push(b.name)
+      if (typeof content === 'string') {
+        said.push(content)
+        final.push(content)
+      } else if (Array.isArray(content)) {
+        for (const b of content) {
+          if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+            said.push(b.text.trim())
+            final.push(b.text.trim())
+          } else if (b?.type === 'tool_use' && typeof b.name === 'string') {
+            push(tools, b.name)
+            final = []
+            const file = fileOf(b.input)
+            if (file && CHANGES_FILE.test(b.name)) push(files, file)
+            else if (file && READS_FILE.test(b.name)) push(reads, file)
+            if (typeof b.input?.command === 'string' && b.input.command.trim()) push(commands, b.input.command.trim().slice(0, 2000))
+          }
+        }
       }
     }
-    return { turn: t.turn, at: t.at, uuid: t.uuid, user: t.text, assistant: said.join('\n\n').trim(), tools }
+    const answer = said.join('\n\n').trim()
+    return { turn: t.turn, at: t.at, uuid: t.uuid, user: t.text, assistant: answer, final: final.join('\n\n').trim() || said.at(-1) || '', tools, files: files.slice(0, 40), reads: reads.filter((f) => !files.includes(f)).slice(0, 40), commands: commands.slice(0, 40) }
   })
 }
 

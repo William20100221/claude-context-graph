@@ -54,7 +54,7 @@ test('the background indexer finds claude on PATH, runs it on Haiku with its own
   const env = { ...s.env, PATH: bin }
   assert.ok(findClaude(env))
   assert.equal(indexerMode({ indexer: 'auto' }, env), 'haiku')
-  assert.equal(indexerMode({ indexer: 'auto' }, { PATH: '' }), findClaude({ PATH: '' }) ? 'haiku' : 'self')
+  assert.equal(indexerMode({ indexer: 'auto' }, { PATH: '' }), findClaude({ PATH: '' }) ? 'haiku' : 'local')
   assert.equal(indexerMode({ indexer: 'off' }, env), 'off')
   const out = await callModel('Conversation to index:\n[m0 user]\nhi', { model: 'haiku', indexTimeoutSec: 30, indexBudgetUsd: 0.05, indexCommand: null }, env)
   assert.match(out, /Redis session store/)

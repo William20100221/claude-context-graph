@@ -6,19 +6,24 @@
  *   SessionStart       a short note that memory exists; after a compaction, this session's table of
  *                      contents (every earlier turn, recallable word for word); catch-up indexing
  *   UserPromptSubmit   the topics of earlier sessions that match the prompt (no model call)
- *   Stop               every few turns, index the new ones in the background (or ask Claude to)
+ *   Stop               index the new turns: every turn without a model (local), every few turns in
+ *                      the background (haiku), or ask Claude to (self)
  *   PreCompact         index what is not indexed yet before Claude Code summarises it
  *   SessionEnd         index the rest
+ *
+ * The prompt and Stop hooks also keep the session's journal (turns.js): the prompt as typed, and
+ * Claude's final answer, which the transcript often does not hold yet when Stop runs (#10).
  */
 import { memoryOn } from './core/chat.js'
 import { surfaceNodes } from './core/graph.js'
 import { estimateTokens, sliceChars } from './core/text.js'
 import { loadConfig, projectDirOf, projectRoot } from './config.js'
 import { noteCurrent, sweepPointers } from './current.js'
-import { CHILD_ENV, indexerMode, spawnIndexer } from './indexer.js'
+import { CHILD_ENV, chooseIndexer, indexSession, readIndexerState, spawnIndexer } from './indexer.js'
 import { blockFor, inGap, indexable, loadViews, sameLine, startNote } from './memory.js'
 import { cidFor, ensureProject, listSessions, locked, readGraph, readMeta, updateMeta, writeMeta } from './store.js'
-import { firstKey, humanTurns, readTranscript, titleOf } from './transcript.js'
+import { firstKey, promptTurnText, titleOf } from './transcript.js'
+import { noteAnswer, noteNonTurn, notePrompt, promptTurns } from './turns.js'
 
 const context = (hookEventName, additionalContext) => (additionalContext ? { hookSpecificOutput: { hookEventName, additionalContext } } : undefined)
 
@@ -126,7 +131,7 @@ async function catchUp(root, sid, cfg, start) {
   let started = 0
   for (const { sid: other, meta } of await listSessions(root)) {
     if (started >= 2) break
-    if (other === sid || meta.forgotten || !memoryOn(meta) || !meta.transcript || backingOff(meta)) continue
+    if (other === sid || meta.forgotten || !memoryOn(meta) || backingOff(meta)) continue
     const idle = Date.now() - new Date(meta.lastActiveAt ?? 0).getTime()
     if (idle < 15 * 60000 || (meta.turnCount ?? 0) <= Math.max(meta.indexedTurns ?? 0, meta.inherited ?? 0)) continue
     await start(other)
@@ -148,36 +153,44 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
   const cfg = loadConfig(projectDir, env)
   await ensureProject(root, projectDir)
   await noteCurrent(root, { sid, transcript: input.transcript_path }, env)
-  const mode = indexerMode(cfg, env)
-  const startIndex = start ?? ((target) => spawnIndexer({ pluginRoot, root, sid: target, projectDir, env }))
+  const { mode } = chooseIndexer(cfg, env, readIndexerState(root))
+  const spawnFor = start ?? ((target) => spawnIndexer({ pluginRoot, root, sid: target, projectDir, env }))
+  // Local indexing takes milliseconds, so it runs right here: nothing waits on a background process
+  // that a cloud container may stop.
+  const startIndex = mode === 'local' ? (target) => indexSession({ root, sid: target, cfg, mode: 'local', all: true, env }).catch(() => {}) : spawnFor
+  const indexing = mode === 'haiku' || mode === 'local'
   const maybeIndex = async (meta, turns, min) => {
-    if (mode !== 'haiku' || !memoryOn(meta) || meta.forgotten || backingOff(meta)) return
-    if (indexable(meta, turns).length >= min) await startIndex(sid)
+    if (!indexing || !memoryOn(meta) || meta.forgotten || backingOff(meta)) return
+    if (indexable(meta, turns).length >= (mode === 'local' ? 1 : min)) await startIndex(sid)
   }
+  const turnsNow = () => promptTurns(root, sid, input.transcript_path)
 
   if (event === 'session-start') {
-    const turns = humanTurns(readTranscript(input.transcript_path))
+    const turns = await turnsNow()
     let meta = await observe(root, sid, input, turns)
     const source = input.source ?? 'startup'
     let text = ''
     if (source === 'compact') {
       meta = await updateMeta(root, sid, (m) => Object.assign(m, { compacted: true, compactedAt: turns.length, ctx: freshCtx() }))
-      if (memoryOn(meta)) text = compactNote(meta, await readGraph(root, sid), turns)
       await maybeIndex(meta, turns, 1)
+      if (memoryOn(meta)) text = compactNote(await readMeta(root, sid) ?? meta, await readGraph(root, sid), turns)
     } else {
       // A resumed session gets its old context back; anything else starts with an empty one.
       if (source !== 'resume') meta = await updateMeta(root, sid, (m) => Object.assign(m, { ctx: freshCtx() }))
       if (memoryOn(meta)) text = startNote(await loadViews(root, sid), meta)
     }
-    if (mode === 'haiku') await catchUp(root, sid, cfg, startIndex).catch(() => {})
+    if (indexing) await catchUp(root, sid, cfg, startIndex).catch(() => {})
     if (Math.random() < 0.05) await sweepPointers(root).catch(() => {})
     return context('SessionStart', text)
   }
 
   if (event === 'prompt') {
-    const prompt = String(input.prompt ?? '')
+    // Only the person's own words count: not a thread's wrapper, a slash command or plumbing (#11).
+    const prompt = promptTurnText(input.prompt)
     let meta = await observe(root, sid, input, undefined)
-    if (!memoryOn(meta) || meta.forgotten) return undefined
+    const journaled = prompt !== undefined && memoryOn(meta) && !meta.forgotten
+    await (journaled ? notePrompt(root, sid, prompt, { turn: (meta.turnCount ?? 0) + 1 }) : noteNonTurn(root, sid)).catch(() => {})
+    if (!journaled) return undefined
     if (!Number.isInteger(meta.cid)) {
       meta = await locked(root, async () => {
         const m = await readMeta(root, sid)
@@ -204,12 +217,17 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
     return context('UserPromptSubmit', block.text)
   }
 
-  const turns = humanTurns(readTranscript(input.transcript_path))
+  // The answer the turn ended with, which the transcript may not hold yet (#10).
+  if (event === 'stop') {
+    const before = await readMeta(root, sid)
+    if (before && memoryOn(before) && !before.forgotten) await noteAnswer(root, sid, input.last_assistant_message).catch(() => {})
+  }
+  const turns = await turnsNow()
   const meta = await observe(root, sid, input, turns)
 
   if (event === 'stop') {
     if (!memoryOn(meta) || meta.forgotten || mode === 'off') return undefined
-    if (mode === 'haiku') {
+    if (indexing) {
       await maybeIndex(meta, turns, cfg.indexEveryTurns)
       return undefined
     }

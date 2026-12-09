@@ -19,11 +19,11 @@ import { emptyGraph } from './core/graph.js'
 import { renderMap } from './core/render.js'
 import { loadConfig, projectRoot } from './config.js'
 import { currentSid, sidOfChat } from './current.js'
-import { findClaude, indexerMode, indexSession } from './indexer.js'
+import { chooseIndexer, findClaude, indexSession, readIndexerState } from './indexer.js'
 import { indexable, loadViews } from './memory.js'
 import { selfIndexRequest } from './hooks.js'
 import { listSessions, locked, readGraph, readMeta, sessionDir, writeGraph, writeMeta, writeMsgs } from './store.js'
-import { humanTurns, readTranscript } from './transcript.js'
+import { promptTurns } from './turns.js'
 
 function argValue(args, name) {
   const i = args.indexOf(name)
@@ -46,7 +46,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
   const given = explicit && !/^\$|^\s*$/.test(explicit) ? explicit : undefined
   const sid = given ?? (await currentSid(root, { env }))
   const meta = sid ? await readMeta(root, sid) : undefined
-  const turnsOf = (m) => humanTurns(readTranscript(m?.transcript))
+  const turnsOf = (m) => promptTurns(root, sid, m?.transcript)
   const name = meta?.cid ? `c${meta.cid}` : 'this session'
 
   switch (command) {
@@ -54,22 +54,24 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       const sessions = (await listSessions(root)).filter((s) => !s.meta.forgotten)
       let topics = 0
       for (const s of sessions) topics += Object.keys((await readGraph(root, s.sid)).nodes).length
-      const mode = indexerMode(cfg, env)
+      const choice = chooseIndexer(cfg, env, readIndexerState(root))
       const lines = [
         `context-graph memory for ${projectDir}`,
         `${plural(sessions.filter((s) => Number.isInteger(s.meta.cid)).length, 'session')}, ${plural(topics, 'topic')} · stored in ${root}`
       ]
       if (meta) {
-        const turns = turnsOf(meta)
+        const turns = await turnsOf(meta)
         const flags = [memoryOn(meta) ? 'memory on' : 'memory off', sharedOn(meta) ? 'shared' : 'private'].join(', ')
         lines.push(`This session: ${name}, ${plural(turns.length, 'turn')}, ${Math.min(meta.indexedTurns ?? 0, turns.length)} indexed, ${plural(indexable(meta, turns).length, 'turn')} waiting · ${flags}`)
         const st = meta.stats ?? {}
         lines.push(`Sent to Claude here: ${plural(st.blocks ?? 0, 'memory note')} (about ${st.blockTokens ?? 0} tokens) · ${plural(st.recalls ?? 0, 'recall')} (about ${st.recallTokens ?? 0} tokens)`)
       } else lines.push('This session: not seen yet (the hooks record it on its first message).')
       const claude = findClaude(env)
-      lines.push(mode === 'haiku'
-        ? `Indexing: in the background with ${cfg.indexCommand ? cfg.indexCommand.join(' ') : `claude -p --model ${cfg.model}`} every ${plural(cfg.indexEveryTurns, 'turn')}, before compaction and at session end${claude || cfg.indexCommand ? '' : ' (claude not found on PATH!)'}`
-        : mode === 'self' ? `Indexing: Claude saves its own turns every ${plural(cfg.indexEveryTurns, 'turn')} (no claude CLI on PATH, or indexer "self")` : 'Indexing: off (indexer "off")')
+      const every = plural(cfg.indexEveryTurns, 'turn')
+      lines.push(choice.mode === 'haiku'
+        ? `Indexing: in the background with ${cfg.indexCommand ? cfg.indexCommand.join(' ') : `claude -p --model ${cfg.model}`} every ${every}, before compaction and at session end${claude || cfg.indexCommand ? '' : ' (claude not found on PATH!)'}`
+        : choice.mode === 'local' ? `Indexing: on this machine without a model (local), every turn: ${choice.reason}`
+          : choice.mode === 'self' ? `Indexing: Claude saves its own turns every ${every} (${choice.reason})` : `Indexing: off (${choice.reason})`)
       const failing = sessions.map((s) => s.meta).filter((m) => m.lastError).sort((a, b) => String(b.lastError.at).localeCompare(String(a.lastError.at)))[0]
       if (failing) lines.push(`Last indexing problem (${failing.cid ? `c${failing.cid}` : 'a session'}, ${failing.lastError.at.slice(0, 16).replace('T', ' ')}): ${failing.lastError.message}`)
       const log = join(root, 'index.log')
@@ -95,8 +97,8 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
     case 'save': {
       if (!meta) return 'Nothing to save yet: this session has not been recorded (send a message first).'
       if (!memoryOn(meta)) return 'Memory is off in this session; /context-graph:on turns it back on.'
-      const mode = indexerMode(cfg, env)
-      const turns = turnsOf(meta)
+      const { mode } = chooseIndexer(cfg, env, readIndexerState(root))
+      const turns = await turnsOf(meta)
       const pending = indexable(meta, turns)
       if (pending.length === 0) return `Nothing new to save: all ${plural(turns.length, 'turn')} of ${name} are indexed.`
       if (mode === 'self' || mode === 'off') {
@@ -113,14 +115,14 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       const result = await indexSession({ root, sid, cfg, all: true, ...(call ? { call } : {}) })
       if (result.error) return `Indexing failed: ${result.error}`
       if (result.skipped) return `Nothing indexed: ${result.skipped}.`
-      return `Indexed turns t${result.indexed[0]}-t${result.indexed[1]} of ${name}: ${plural(result.created, 'new topic')}, ${plural(result.topics, 'topic')} in this session.`
+      return `Indexed turns t${result.indexed[0]}-t${result.indexed[1]} of ${name}${result.mode === 'local' ? ' (without a model)' : ''}: ${plural(result.created, 'new topic')}, ${plural(result.topics, 'topic')} in this session.`
     }
     case 'off':
     case 'on':
     case 'private':
     case 'share': {
       if (!sid) return 'No session recorded yet: send a message first, then run this again.'
-      const turns = turnsOf(meta)
+      const turns = await turnsOf(meta)
       const after = await locked(root, async () => {
         const m = (await readMeta(root, sid)) ?? { sid, startedAt: new Date().toISOString() }
         if (command === 'off' && memoryOn(m)) Object.assign(m, { memoryOff: true, offFrom: turns.length + 1 })
@@ -157,7 +159,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
         await locked(root, async () => {
           const m = await readMeta(root, s)
           if (!m) return
-          const count = humanTurns(readTranscript(m.transcript)).length || (m.turnCount ?? 0)
+          const count = (await promptTurns(root, s, m.transcript)).length || (m.turnCount ?? 0)
           removed += Object.keys((await readGraph(root, s)).nodes).length
           await writeMsgs(root, s, { v: 1, t: {} })
           await writeGraph(root, s, emptyGraph())

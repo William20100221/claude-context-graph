@@ -1,16 +1,19 @@
 /**
  * Indexing: turning a session's new turns into topics.
  *
- * The default runs a background `claude -p` on Haiku, with the user's own Claude Code sign-in (no
- * API key, no extra setup), off the critical path: a hook starts it detached and returns at once.
- * It reads the turns from the transcript, asks for the JSON the core's builder prompt describes,
- * and merges the answer under the project lock. The prompt is ordered from most to least stable
- * (core builder.js), so repeated calls share a cached prefix.
- *
- * `self` mode asks Claude, in the session, to call the `remember` tool instead (see hooks.js).
+ * Three indexers (`indexer` setting; `auto` picks one, see chooseIndexer):
+ *   haiku  a background `claude -p` on Haiku with the user's own Claude Code sign-in, off the
+ *          critical path: a hook starts it detached and returns at once. It reads the turns, asks
+ *          for the JSON the core's builder prompt describes, and merges the answer under the
+ *          project lock. The prompt is ordered from most to least stable (core builder.js), so
+ *          repeated calls share a cached prefix.
+ *   local  no model (local-indexer.js): topics read from the turns themselves, inside the hook, in
+ *          milliseconds. Used where `claude -p` cannot run: cloud sessions such as Claude project
+ *          threads (not signed in), no CLI, or after a sign-in error (#4).
+ *   self   the Stop hook asks Claude, in the session, to call the `remember` tool (see hooks.js).
  */
 import { spawn } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { mkdir, open, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -18,10 +21,11 @@ import { delimiter, join } from 'node:path'
 import { builderPrompt, parseBuilderOutput, planSpan } from './core/builder.js'
 import { mergeDelta } from './core/graph.js'
 import { mergeParts } from './core/labels.js'
+import { localIndex } from './local-indexer.js'
 import { indexable } from './memory.js'
 import { redactSecrets } from './redact.js'
-import { cidFor, listSessions, locked, readGraph, readMeta, readMsgs, sessionDir, writeGraph, writeMeta, writeMsgs } from './store.js'
-import { readTranscript, turnsWithAnswers } from './transcript.js'
+import { cidFor, listSessions, locked, readGraph, readJson, readMeta, readMsgs, sessionDir, writeGraph, writeJson, writeMeta, writeMsgs } from './store.js'
+import { answerTurns } from './turns.js'
 
 /** Set in the indexer's own `claude -p` so this plugin's hooks there do nothing (no loops). */
 export const CHILD_ENV = 'CONTEXT_GRAPH_CHILD'
@@ -46,12 +50,51 @@ export function findClaude(env = process.env) {
   return undefined
 }
 
-/** The indexer that will run: 'haiku', 'self' or 'off'. */
-export function indexerMode(cfg, env = process.env) {
-  if (cfg.indexer === 'off' || cfg.indexer === 'self') return cfg.indexer
-  if (cfg.indexCommand || cfg.indexer === 'haiku') return 'haiku'
-  return findClaude(env) ? 'haiku' : 'self'
+/** Errors that mean `claude -p` cannot run here at all (no sign-in, no CLI), not that one call went wrong. */
+export const SIGN_IN_ERROR = /not signed in|sign(?:ed)?[ -]?in|log(?:ged)?[ -]?in|authenticat|unauthori[sz]ed|\b401\b|api key|credit balance|not found on PATH/i
+
+/** After a sign-in error, `auto` indexes locally for this long before it tries `claude -p` again. */
+export const SIGN_IN_RETRY_MS = 24 * 3600000
+
+const statePath = (root) => join(root, 'state', 'indexer.json')
+
+/** What the project's indexing learned about this machine: { signInFailedAt, signInError }. */
+export function readIndexerState(root) {
+  if (!root) return {}
+  try {
+    const value = JSON.parse(readFileSync(statePath(root), 'utf8'))
+    return value && typeof value === 'object' ? value : {}
+  } catch {
+    return {}
+  }
 }
+
+export async function noteSignInFailure(root, message, at = new Date().toISOString()) {
+  const state = await readJson(statePath(root), {})
+  await writeJson(statePath(root), { ...(state && typeof state === 'object' ? state : {}), signInFailedAt: at, signInError: String(message).slice(0, 200) })
+}
+
+/**
+ * The indexer that will run and why: { mode: 'haiku' | 'local' | 'self' | 'off', reason }.
+ * `auto` runs Haiku in the background when it can, and indexes locally (no model) where it cannot:
+ * in cloud sessions (Claude project threads, Claude Code on the web), where `claude -p` is not
+ * signed in; without the claude CLI; and for a day after `claude -p` failed to sign in.
+ */
+export function chooseIndexer(cfg, env = process.env, state = {}) {
+  if (cfg.indexer === 'off') return { mode: 'off', reason: 'indexer is set to "off"' }
+  if (cfg.indexer === 'self') return { mode: 'self', reason: 'indexer is set to "self"' }
+  if (cfg.indexer === 'local') return { mode: 'local', reason: 'indexer is set to "local"' }
+  if (cfg.indexCommand) return { mode: 'haiku', reason: 'indexCommand is set' }
+  if (cfg.indexer === 'haiku') return { mode: 'haiku', reason: 'indexer is set to "haiku"' }
+  if (env.CLAUDE_CODE_REMOTE === 'true') return { mode: 'local', reason: 'this is a cloud session, where claude -p is not signed in' }
+  if (!findClaude(env)) return { mode: 'local', reason: 'the claude command is not on PATH' }
+  const failed = Date.parse(state.signInFailedAt ?? '')
+  if (Date.now() - failed < SIGN_IN_RETRY_MS) return { mode: 'local', reason: `claude -p could not sign in on ${String(state.signInFailedAt).slice(0, 16).replace('T', ' ')}; trying it again a day later` }
+  return { mode: 'haiku', reason: 'auto' }
+}
+
+/** The indexer that will run: 'haiku', 'local', 'self' or 'off'. */
+export const indexerMode = (cfg, env = process.env, state = {}) => chooseIndexer(cfg, env, state).mode
 
 /**
  * Flag sets for `claude -p`, newest first: an older CLI that rejects a flag gets the next set.
@@ -153,34 +196,55 @@ async function workspaceSubjects(root, sid) {
 
 /**
  * Index a session's pending turns. Returns what happened, for the caller to log or print:
- * { indexed: [first, last], topics, created } | { skipped: reason } | { error }.
- * `call(prompt)` is the model (callModel by default; tests pass a fake).
+ * { indexed: [first, last], topics, created, mode } | { skipped: reason } | { error }.
+ * `mode` is 'haiku' (a model call: `call(prompt)`, callModel by default; tests pass a fake) or
+ * 'local' (no model). In `auto`, a model call that fails to sign in switches to local at once,
+ * for this span and for a day after (#4).
  */
-export async function indexSession({ root, sid, cfg, call = (p) => callModel(p, cfg), now = () => new Date().toISOString(), all = false }) {
+export async function indexSession({ root, sid, cfg, call, now = () => new Date().toISOString(), all = false, env = process.env, mode }) {
   return withIndexLock(root, sid, cfg, async () => {
     const meta = await readMeta(root, sid)
     if (!meta || meta.forgotten) return { skipped: 'no memory for this session' }
-    if (!meta.transcript || !existsSync(meta.transcript)) return { skipped: 'transcript not found' }
-    const turns = turnsWithAnswers(readTranscript(meta.transcript))
+    const turns = await answerTurns(root, sid, meta.transcript)
+    if (turns.length === 0) return { skipped: meta.transcript ? 'no turns in the transcript yet' : 'transcript not found' }
     let pending = indexable(meta, turns)
     if (pending.length === 0) return { skipped: 'nothing new to index' }
+    let use = mode ?? (indexerMode(cfg, env, readIndexerState(root)) === 'local' ? 'local' : 'haiku')
+    const model = call ?? ((p) => callModel(p, cfg, env))
     let rounds = 0
     let last
     // A long backlog is read in several calls, oldest first; `all` keeps going until it is done.
     do {
-      const result = await indexSpan({ root, sid, cfg, call, now, pending })
+      const result = await indexSpan({ root, sid, cfg, call: model, now, pending, mode: use, fallback: cfg.indexer === 'auto' && !cfg.indexCommand })
+      if (result.mode) use = result.mode
       last = result
       if (result.error || !result.indexed) break
       const fresh = await readMeta(root, sid)
       pending = indexable(fresh, turns)
       rounds++
-    } while (all && pending.length > 0 && rounds < 20)
+    } while (all && pending.length > 0 && rounds < 50)
     return last
   })
 }
 
-async function indexSpan({ root, sid, cfg, call, now, pending }) {
-  const clean = (text) => (cfg.redact ? redactSecrets(text) : text)
+/** What the indexers read of a turn: masked, the same for the model and for local indexing. */
+const masked = (cfg) => (text) => (cfg.redact ? redactSecrets(String(text ?? '')) : String(text ?? ''))
+
+async function indexSpan({ root, sid, cfg, call, now, pending, mode, fallback }) {
+  const clean = masked(cfg)
+  const meta0 = await readMeta(root, sid)
+  const graph0 = await readGraph(root, sid)
+  if (mode === 'local') {
+    const turns = pending.map((t) => ({ ...t, user: clean(t.user), assistant: clean(t.assistant), final: clean(t.final), commands: (t.commands ?? []).map(clean) }))
+    let parsed
+    try {
+      parsed = localIndex({ turns, graph: graph0, meta: meta0, cwd: meta0.cwd })
+    } catch (error) {
+      await bumpFailure(root, sid, `local indexing failed: ${error.message}`)
+      return { error: `local indexing failed: ${error.message}` }
+    }
+    return commit({ root, sid, cfg, now, pending, lastTurn: pending.at(-1).turn, parsed, refsOf: (list) => list.filter(Number.isInteger), partsOf: () => [], mode: 'local' })
+  }
   const messages = []
   for (const t of pending) {
     messages.push({ role: 'user', text: clean(t.user), turn: t.turn })
@@ -189,8 +253,6 @@ async function indexSpan({ root, sid, cfg, call, now, pending }) {
   const plan = planSpan(messages, cfg.maxSpanChars)
   const span = plan.messages
   const lastTurn = plan.rest ? plan.rest.turn - 1 : pending.at(-1).turn
-  const meta0 = await readMeta(root, sid)
-  const graph0 = await readGraph(root, sid)
   const prompt = builderPrompt({
     graph: graph0,
     summary: meta0.summary,
@@ -203,6 +265,11 @@ async function indexSpan({ root, sid, cfg, call, now, pending }) {
   try {
     answer = await call(withMemoryRule(prompt))
   } catch (error) {
+    if (fallback && SIGN_IN_ERROR.test(error.message)) {
+      // claude -p cannot run here: index this span without a model now, and the next ones too.
+      await noteSignInFailure(root, error.message).catch(() => {})
+      return indexSpan({ root, sid, cfg, call, now, pending, mode: 'local' })
+    }
     await bumpFailure(root, sid, error.message)
     return { error: error.message }
   }
@@ -225,8 +292,19 @@ async function indexSpan({ root, sid, cfg, call, now, pending }) {
     await bumpFailure(root, sid, 'the indexer answered without topics JSON')
     return { error: 'the indexer answered without topics JSON' }
   }
-  const at = now()
   const turnOf = (i) => span[i]?.turn
+  return commit({
+    root, sid, cfg, now, pending, lastTurn, parsed,
+    refsOf: (list) => list.map(turnOf).filter(Number.isInteger),
+    partsOf: (parts) => parts.map((p) => ({ from: turnOf(p.msgs[0]), to: turnOf(p.msgs[1]), type: p.type, about: p.about })).filter((p) => Number.isInteger(p.from) && Number.isInteger(p.to)),
+    mode: 'haiku'
+  })
+}
+
+/** Merge an indexer's answer under the lock: sources first, then the graph that points at them, then the position. */
+async function commit({ root, sid, cfg, now, pending, lastTurn, parsed, refsOf, partsOf, mode }) {
+  const clean = masked(cfg)
+  const at = now()
   const byTurn = new Map(pending.map((t) => [t.turn, t]))
   return locked(root, async () => {
     // Read again under the lock: a remember call may have written meanwhile.
@@ -234,8 +312,7 @@ async function indexSpan({ root, sid, cfg, call, now, pending }) {
     if (!meta || meta.forgotten) return { skipped: 'memory was forgotten meanwhile' }
     const graph = await readGraph(root, sid)
     const msgs = await readMsgs(root, sid)
-    const touched = parsed.skip ? [] : mergeDelta(graph, { nodes: parsed.nodes, edges: parsed.edges }, { now: at, refsOf: (list) => list.map(turnOf).filter(Number.isInteger) })
-    // Text first, then the graph that points at it, then the position (commit order).
+    const touched = parsed.skip ? [] : mergeDelta(graph, { nodes: parsed.nodes, edges: parsed.edges }, { now: at, refsOf })
     if (cfg.keepSources) {
       for (const { id } of touched) {
         for (const turn of graph.nodes[id].refs ?? []) {
@@ -251,15 +328,16 @@ async function indexSpan({ root, sid, cfg, call, now, pending }) {
     if (parsed.subject) meta.subject = parsed.subject
     if (parsed.type) meta.type = parsed.type
     if (parsed.project !== undefined) meta.project = parsed.project ?? undefined
-    const parts = (parsed.parts ?? []).map((p) => ({ from: turnOf(p.msgs[0]), to: turnOf(p.msgs[1]), type: p.type, about: p.about })).filter((p) => Number.isInteger(p.from) && Number.isInteger(p.to))
+    const parts = partsOf(parsed.parts ?? [])
     if (parts.length > 0) meta.parts = mergeParts(meta.parts, parts.map((p) => ({ ...p, turns: [p.from, p.to] })))
     meta.indexedTurns = Math.max(meta.indexedTurns ?? 0, lastTurn)
     meta.builtAt = at
+    meta.indexedBy = mode
     meta.stats = { ...meta.stats, builds: (meta.stats?.builds ?? 0) + 1 }
     delete meta.lastError
     meta.failures = 0
     await writeMeta(root, sid, meta)
-    return { indexed: [pending[0].turn, lastTurn], topics: Object.keys(graph.nodes).length, created: touched.filter((t) => t.isNew).length }
+    return { indexed: [pending[0].turn, lastTurn], topics: Object.keys(graph.nodes).length, created: touched.filter((t) => t.isNew).length, mode }
   })
 }
 

@@ -5,6 +5,7 @@
  *   status              what is stored, this session's state, how indexing runs, the last error
  *   stats               tokens memory saved and cost, for this session and the project (#8)
  *   map                 every session with its best-connected topics
+ *   view [--out <file>] [--no-open]   the memory map as an HTML page, opened in the browser (#7)
  *   find <words>        topics matching the words
  *   recall <id>         what the recall tool returns for an id
  *   save                index this session now (or, in self mode, ask Claude to)
@@ -13,7 +14,7 @@
  *   forget [this|cN|all]  delete stored memory
  */
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { memoryOn, sharedOn } from './core/chat.js'
 import { emptyGraph } from './core/graph.js'
@@ -93,6 +94,17 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
     case 'map': {
       const views = (await loadViews(root, sid)).filter((v) => Object.keys(v.graph.nodes).length > 0)
       return renderMap(views).replace('/context-graph build indexes this one now', '/context-graph:save indexes this one now').replace(/ · 1 topics · /g, ' · 1 topic · ')
+    }
+    case 'view': {
+      const { writeView } = await import('./view.js')
+      const open = !rest.includes('--no-open')
+      const out = argValue(rest, '--out')
+      const r = await writeView({ root, projectDir, env, out: out ? resolve(cwd, out) : undefined, open })
+      const what = `${plural(r.sessions, 'session')} and ${plural(r.topics, 'topic')}`
+      const empty = r.topics === 0 ? ' Nothing is indexed yet, so it is empty for now.' : ''
+      if (r.opened) return `Memory map of ${what} opened in your browser: ${r.file}${empty}`
+      if (r.shared) return `Memory map of ${what} saved in this Claude project's files: ${r.file} (open it from the project's files; it is redrawn after indexing).${empty}`
+      return `Memory map of ${what} saved: ${r.file} (open this file in a browser).${empty}`
     }
     case 'find': {
       const { search } = await import('./tools.js')
@@ -183,6 +195,6 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
     case 'where':
       return sid ? sessionDir(root, sid) : root
     default:
-      return `Unknown command "${command}". Commands: status, stats, map, find, recall, save, off, on, private, share, forget.`
+      return `Unknown command "${command}". Commands: status, stats, map, view, find, recall, save, off, on, private, share, forget.`
   }
 }

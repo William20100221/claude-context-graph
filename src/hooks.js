@@ -10,6 +10,7 @@
  *                      the background (haiku), or ask Claude to (self)
  *   PreCompact         index what is not indexed yet before Claude Code summarises it
  *   SessionEnd         index the rest
+ * After indexing, the memory map (view.js) is redrawn when it is due (#7).
  *
  * The prompt and Stop hooks also keep the session's journal (turns.js): the prompt as typed, and
  * Claude's final answer, which the transcript often does not hold yet when Stop runs (#10).
@@ -25,6 +26,7 @@ import { addToContext, charge, credit, endTurn, usedTopics } from './savings.js'
 import { assignCid, ensureProject, listSessions, locked, readGraph, readMeta, sessionWithCid, settleCid, updateMeta, writeMeta } from './store.js'
 import { firstKey, promptTurnText, readTranscript, titleOf, turnsWithAnswers } from './transcript.js'
 import { noteAnswer, noteNonTurn, notePrompt, promptTurns } from './turns.js'
+import { refreshView } from './view.js'
 
 const context = (hookEventName, additionalContext) => (additionalContext ? { hookSpecificOutput: { hookEventName, additionalContext } } : undefined)
 
@@ -289,6 +291,7 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
     if (!memoryOn(meta) || meta.forgotten || mode === 'off') return undefined
     if (indexing) {
       await maybeIndex(meta, turns, cfg.indexEveryTurns, entries)
+      await refreshView({ root, projectDir, env, cfg }).catch(() => {})
       return undefined
     }
     // self: Claude saves its own turns. Never while a Stop hook already made it continue (no loops).
@@ -308,6 +311,7 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
 
   if (event === 'pre-compact' || event === 'session-end') {
     await maybeIndex(meta, turns, 1)
+    if (indexing && memoryOn(meta)) await refreshView({ root, projectDir, env, cfg }).catch(() => {})
     return undefined
   }
   return undefined

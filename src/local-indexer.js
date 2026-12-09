@@ -146,8 +146,20 @@ const ASK = /^(?:please |pls |now |then |ok,? |also,? |and )?(?:add|fix|move|mak
  */
 export function askOf(prompt) {
   const all = sentences(prompt)
-  return all.find((s) => isQuestion(s) || ASK.test(s)) ?? all[0] ?? clip(prompt, 200)
+  const i = all.findIndex((s) => isQuestion(s) || ASK.test(s))
+  if (i < 0) return all[0] ?? clip(prompt, 200)
+  // "The dashboard takes 2 seconds to load. Find out why.": an ask that names nothing takes the
+  // sentence next to it, which says what it is about.
+  if (substance(all[i]) === 0) {
+    if (i > 0) return `${all[i - 1]} ${all[i]}`
+    if (all[1]) return `${all[0]} ${all[1]}`
+  }
+  return all[i]
 }
+
+/** Words of an ask beyond the asking itself ("find out", "look into it", "fix this"). */
+const ASKING = new Set('find out look into figure fix check explain tell show help investigate debug review test run do it this that again me us for please try see same'.split(' '))
+const substance = (text) => labelOf(text).split(' ').filter((w) => w && !ASKING.has(w.toLowerCase())).length
 
 /** Commands worth remembering: tests, builds, installs, releases, commits, pull requests, issues. */
 const NOTABLE = [

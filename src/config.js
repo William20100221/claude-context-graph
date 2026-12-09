@@ -56,7 +56,12 @@ export const DEFAULTS = Object.freeze({
   /** Store the cited turns word for word, so recall works after Claude Code deletes old transcripts. */
   keepSources: true,
   /** In a Claude project, one memory for all its threads, in the project's files (see above). */
-  shareProjectMemory: true
+  shareProjectMemory: true,
+  /**
+   * Keep the memory map (/context-graph:view) current: redrawn after indexing at most this often, in
+   * a Claude project's files always, on a computer once a map has been made. 0 turns it off.
+   */
+  mapRefreshMinutes: 10
 })
 
 export const INDEXERS = ['auto', 'haiku', 'local', 'self', 'off']

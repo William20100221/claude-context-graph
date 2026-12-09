@@ -11,7 +11,8 @@ import { sandbox } from './helpers.js'
 test('one project folder written two ways is one memory', () => {
   assert.equal(projectSlug('C:\\Projects\\App'), projectSlug('c:/projects/app/'))
   assert.notEqual(projectSlug('/home/a/app'), projectSlug('/home/b/app'))
-  assert.match(projectSlug('/home/a/My App'), /^My-App-[0-9a-f]{10}$/)
+  // Windows folder names ignore case, so there the slug is lower case.
+  assert.match(projectSlug('/home/a/My App'), process.platform === 'win32' ? /^my-app-[0-9a-f]{10}$/ : /^My-App-[0-9a-f]{10}$/)
 })
 
 test('settings layer: defaults, then yours, then the project file; wrong types are ignored', () => {

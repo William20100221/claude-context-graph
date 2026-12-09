@@ -589,12 +589,14 @@ export function viewPath(root, env = process.env) {
 /** Open a file in the default browser, when this machine has one to open (not in a cloud session). */
 export function openInBrowser(file, env = process.env) {
   if (env.CLAUDE_CODE_REMOTE === 'true' || env.CONTEXT_GRAPH_NO_OPEN) return false
-  // On Windows the empty argument is start's window title (Node passes it as ""), so a path with
-  // spaces is not taken for one.
-  const [cmd, args] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', file]] : process.platform === 'darwin' ? ['open', [file]] : ['xdg-open', [file]]
   if (process.platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) return false
+  // On Windows, cmd's start opens it; the whole line is quoted for cmd (/s) and the path inside it,
+  // so a path with spaces or & stays one path. The empty "" is start's window title.
+  const [cmd, args, verbatim] = process.platform === 'win32'
+    ? [env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"start "" "${String(file).replace(/"/g, '')}""`], true]
+    : process.platform === 'darwin' ? ['open', [file], false] : ['xdg-open', [file], false]
   try {
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true })
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: verbatim })
     child.on('error', () => {})
     child.unref()
     return true

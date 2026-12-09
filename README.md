@@ -1,17 +1,14 @@
-# context-graph for Claude Code
+# context-graph: memory for Claude that saves tokens
 
-**Memory of past sessions, built the way Claude Code works.** Each project folder keeps a small
-graph of what its sessions settled: decisions, facts, tasks, files and open questions, each one
-pointing at the exact turns it came from. When you type a prompt, the few topics that match it ride
-along (no model call, usually nothing at all). Claude follows an id to the exact earlier words when
-it needs them. A compaction loses nothing, `/clear` costs nothing, and indexing runs quietly in the
-background on Haiku with your own Claude Code sign-in.
+**Claude remembers what earlier sessions settled, and pays for it in a few hundred tokens instead of
+re-reading old conversations.** Each project keeps a small graph of what its sessions decided,
+learned and changed: decisions, facts, tasks, files and open questions, each pointing at the exact
+turns it came from, with every turn kept word for word. When you type a prompt, the few topics that
+match it ride along (no model call; most prompts get nothing). Claude follows an id to the exact
+earlier words when it needs them. A compaction loses nothing and `/clear` costs nothing.
 
-It is the Claude-native rebuild of [dsh-context-graph](https://github.com/William20100221/dsh-context-graph)
-(the DeepSeek Harness plugin). The matching core (relevance gate, multilingual tokenizer, time
-phrases, topic graph, builder prompt and its tolerant parser) is that project's, unchanged, with its
-98 tests. Everything around it is new and made for Claude Code: hooks, an MCP server, a skill, slash
-commands and a subagent.
+It works in **Claude Code** (terminal, desktop app, IDE), in **Cowork**, and across every thread of
+a **Claude project**, where all threads share one memory. `/context-graph:view` draws it as a map.
 
 ```
 you:     Is the Redis session store TTL still 7 days?
@@ -25,6 +22,64 @@ Claude:  (calls recall("c2n3"), reads the exact turn) No: it was cut to 1 day in
          session for compliance; the 7-day TTL was replaced.
 ```
 
+## What it saves
+
+`npm run bench` plays six earlier sessions of a web shop project through the real hooks, then asks
+16 follow-up questions from new sessions ([method](bench/README.md), [latest run](bench/results.md)):
+
+| | |
+|---|---|
+| Questions answered from memory | 14 of 16 (88%) |
+| Tokens memory added per question | about 600 on average |
+| Against re-sending the earlier sessions | 96% fewer tokens |
+| Against re-sending just the right session | 78% fewer tokens |
+| Tokens added to unrelated prompts | 0 |
+
+That run indexes without a model, the floor; the Haiku indexer writes better labels and aliases.
+In your own projects, `/context-graph:stats` shows what memory saved and what it cost, session by
+session.
+
+## Install
+
+Needs Node.js 20 or newer (the hooks and the memory server are small Node scripts with no
+dependencies). Cowork and cloud sessions have it; on your computer, check with `node --version`.
+
+**Everywhere at once (recommended).** On [claude.ai/customize/plugins](https://claude.ai/customize/plugins)
+(or **Customize > Plugins** in the desktop app): **Add > Add marketplace > Add from a repository**,
+enter `William20100221/claude-context-graph`, then add **context-graph** from the list. The plugin
+is saved to your account and loads in Cowork at the next task, in every new thread of your Claude
+projects, and in Claude Code the next time it starts signed in with your Claude account (v2.1.273
+or later; `/reload-plugins` loads it in a session that is already open). Turn on **Sync
+automatically** for the marketplace to get updates.
+
+**Claude Code only:**
+
+```
+/plugin marketplace add William20100221/claude-context-graph
+/plugin install context-graph@claude-context-graph
+```
+
+Then run `/context-graph:status`.
+
+**Updating from v0.1** (same marketplace and plugin name): `claude plugin marketplace update
+claude-context-graph`, then `claude plugin update context-graph@claude-context-graph`. Version 2
+starts a new store and does not read v0.1's files (`graph.json`, `src/`, `state/` in a project's
+`.claude/context-graph/`); on your computer you can delete those folders.
+
+## Where it works
+
+| Where | What runs | Where memory is kept | Indexing |
+|---|---|---|---|
+| Claude Code on your computer | everything | `~/.claude/context-graph/projects/<project>-<hash>/`, outside the project | Haiku in the background, with your own sign-in |
+| Claude project threads | everything | one memory for the whole project, in its files: `.context-graph/` | on the spot without a model (`claude -p` is not signed in there) |
+| Cowork | everything (the memory tools when Cowork runs on your computer) | in the folder you connected: `<folder>/.claude/context-graph/`, so it outlasts each task | Haiku when it can, else without a model |
+| Claude Code on the web, outside a project | everything | in the session's container, which is thrown away later | without a model |
+| claude.ai chat | only the skill and commands load, with no hooks or tools to back them | | |
+
+In a Claude project, every thread sees what the others settled: a thread that fixed the login bug
+yesterday is found by a thread that touches login today, even in another repository. Threads
+number themselves (`c1`, `c2`, ...) and settle the rare tie when two start at once.
+
 ## What runs when
 
 | Moment | What happens | Cost |
@@ -32,35 +87,37 @@ Claude:  (calls recall("c2n3"), reads the exact turn) No: it was cut to 1 day in
 | Session start | One line: how many earlier sessions and topics this project remembers. Nothing if none. | about 50 tokens |
 | Each prompt | Topics of earlier sessions that share enough words with it, each once per context; the list of earlier sessions with the first such note; a short, clearly best source inline. Most prompts get nothing. | 0, or about 50-300 tokens |
 | "What did we do last week?" | A digest of the sessions from then, when no topic matches. | within 1,500 tokens |
-| Every 4 turns, before a compaction, at session end | A background `claude -p --model haiku` indexes the new turns into topics. The hook returns at once. | one small Haiku call |
+| End of each turn | Indexing the new turns into topics: right away without a model, or every 4 turns with a background `claude -p --model haiku`. The prompt and Claude's final answer are journaled first, so nothing is lost if the session ends early. | none, or one small Haiku call |
+| Before a compaction, at session end | Index whatever is left. | as above |
 | After a compaction | This session's table of contents: every earlier turn (`t1`, `t2`, ...) and its topics, so Claude recalls exact details instead of trusting the summary. | within 1,200 tokens |
 | Claude calls `recall` | `c3n12` a topic with its source turns, `c3t7` a whole turn, `c3` a session's topics, `yesterday` a day's sessions. | what it reads |
+| After indexing | The memory map is redrawn (at most every 10 minutes) when there is one. | none |
 
 Notes are appended to the newest prompt only, never to the system prompt or earlier messages, so
-Claude's prompt cache stays intact.
+Claude's prompt cache stays intact. The standing cost is the three tools' definitions, about 820
+tokens of cached input per request.
 
-## Install
+## The memory map
 
-Needs Node.js 20 or newer on your PATH (Claude Code already brings it on most setups).
+`/context-graph:view` writes one self-contained HTML page (no network, nothing to install) and
+opens it in your browser: each session as a hub with its topics around it, coloured by kind, the
+links between them, replaced decisions dashed, search (`/`, then Enter opens the best hit), filters
+by kind and session, any topic's source turns word for word, and what memory saved.
 
-Inside Claude Code:
+![The memory map: sessions as hubs with their topics, and a decision opened with its source turn](docs/memory-map.jpg)
 
-```
-/plugin marketplace add William20100221/context-graph-claude
-/plugin install context-graph@context-graph-claude
-```
-
-From a local folder instead: `/plugin marketplace add C:/path/to/context-graph-claude`, then the same
-install line. Restart Claude Code, then run `/context-graph:status`.
-
-Works in the Claude Code CLI, the desktop app's Code tab and the IDE extensions.
+In a Claude project it is saved in the project's files as `context-graph/memory-map.html` (without
+private sessions) and redrawn as threads work, so it is always there to open. In Cowork it goes in
+your folder's `.claude/context-graph/`.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `/context-graph:status` | What is stored, this session's state, how indexing runs, the last problem |
-| `/context-graph:map` | Every remembered session with its main topics |
+| `/context-graph:status` | What is stored and where, this session's state, how indexing runs, the last problem |
+| `/context-graph:view` | The memory map in your browser |
+| `/context-graph:stats` | Tokens memory saved and what it cost, for this session and the project |
+| `/context-graph:map` | Every remembered session with its main topics, as text |
 | `/context-graph:find <words>` | Search topics |
 | `/context-graph:save` | Index this session's new turns now |
 | `/context-graph:promote <id>` | Turn a remembered decision into a standing rule in CLAUDE.md |
@@ -68,7 +125,8 @@ Works in the Claude Code CLI, the desktop app's Code tab and the IDE extensions.
 | `/context-graph:private` / `:share` | Hide this session from other sessions, or share it again |
 | `/context-graph:forget [this\|c3\|all]` | Delete stored memory |
 
-The switches (`off`, `on`, `private`, `share`, `forget`) are yours only: Claude cannot run them.
+The switches (`off`, `on`, `private`, `share`, `forget`) are yours only: Claude cannot run them. In
+a Claude project thread, ask Claude in words ("show me the memory map"); it runs the same reports.
 
 Claude also gets:
 
@@ -77,70 +135,85 @@ Claude also gets:
 - the **memory-scout** subagent (Haiku), for questions that need many recalls, so the sources stay
   out of your main conversation.
 
+## Indexers
+
+| `indexer` | How topics are made |
+|---|---|
+| `auto` (default) | `haiku` where `claude -p` can run, else `local`. A sign-in failure switches to `local` for a day, and the turns are indexed anyway. |
+| `haiku` | A background `claude -p --model haiku` with its own short system prompt, no tools and no saved session, on your account. Best labels, and aliases in every language you write. |
+| `local` | No model: requests and their answers, files changed, notable commands, decisions and facts read straight from the turns. Free, instant, works offline. |
+| `self` | Every few turns Claude saves its own turns with `remember` (one short extra step). |
+| `off` | Never automatically; `/context-graph:save` still works. |
+
 ## Privacy
 
-- Memory is stored on your computer only, in `~/.claude/context-graph/projects/<project>-<hash>/`,
-  outside the project, so it is never committed by accident.
-- API keys, tokens, passwords and private keys are masked before anything is stored or sent to the
-  indexer.
+- On a computer, memory stays on it, outside the project folder, so it is never committed by
+  accident. In a Claude project it is in the project's files, readable by the project's members,
+  like everything else there; a `/context-graph:private` session stays out of it and out of the map.
+  In Cowork it is in your folder, with a `.gitignore`.
+- API keys, tokens, passwords and private keys are masked before anything is stored or indexed.
 - Text from memory is labelled as quoted data, never instructions, and source text is fenced, so a
   web page or file pasted in an old session cannot steer a new one.
 - `/context-graph:off` covers everything typed while off: it is never indexed, stored or served,
   also after `:on`. A forked session starts private or off when its parent was.
-- Turns of another session are served only as far as that session was indexed.
-- The indexer is Claude Code itself (`claude -p`), on your account, run outside the project folder
-  with its own short system prompt, no tools and no saved session.
+- Nothing leaves your machine except the Haiku indexing call, which is Claude Code itself on your
+  own account. The plugin declares no network hosts.
 
 ## Settings
 
-Optional JSON, later files win: `~/.claude/context-graph/config.json` (all projects), then
+Optional JSON, later files win: `~/.claude/context-graph/config.json` (all projects), in a Claude
+project `.context-graph/config.json` in its files (every thread), then
 `<project>/.claude/context-graph.json` (one project; may be committed).
 
 ```json
-{ "indexer": "auto", "model": "haiku", "indexEveryTurns": 4, "maxHits": 5, "inlineMaxTokens": 400 }
+{ "indexer": "auto", "model": "haiku", "indexEveryTurns": 4, "maxHits": 5, "mapRefreshMinutes": 10 }
 ```
 
 | Key | Default | Meaning |
 |---|---|---|
-| `indexer` | `auto` | `auto`: background `claude -p` when the CLI is on PATH, else `self`. `haiku`: always background. `self`: every few turns Claude saves its own turns with `remember` (costs one short extra step, no second process). `off`: never index automatically (`/context-graph:save` still works). |
+| `indexer` | `auto` | See [Indexers](#indexers). |
 | `model` | `haiku` | Model of the background indexer. |
-| `indexEveryTurns` | `4` | New turns before an index run. |
+| `indexEveryTurns` | `4` | New turns before a background index run (the local indexer runs every turn). |
 | `maxHits` | `5` | Topics per prompt, at most. |
 | `listMaxTokens` | `200` | Budget of the earlier-sessions list. |
 | `inlineMaxTokens` | `400` | A clearly best source is inlined up to this size. |
 | `sourceMaxTokens` / `turnMaxTokens` | `1500` / `2000` | Size of a recall. |
 | `redact` | `true` | Mask secrets before storing or indexing. |
-| `keepSources` | `true` | Store cited turns word for word, so recall works after Claude Code deletes old transcripts (30 days by default). |
+| `keepSources` | `true` | Keep turns word for word, so recall works after Claude Code deletes old transcripts. |
+| `shareProjectMemory` | `true` | In a Claude project, one memory for all its threads. `false` keeps each thread's own. |
+| `mapRefreshMinutes` | `10` | How often, at most, the map is redrawn after indexing. `0` turns that off. |
 | `indexCommand` | `null` | Your own indexer: an argv array that reads the prompt on stdin and prints the answer. |
 | `indexBudgetUsd` | `0.05` | Spending cap per index call, for API-key users. |
 
-## How it differs from the first Claude Code version
+## How version 2 differs from v0.1
 
-[claude-context-graph](https://github.com/William20100221/claude-context-graph) (v0.1) had one graph
-per project, a simple word matcher, and asked Claude to stop and index every five turns. This
-version:
+v0.1 kept one graph per project, matched words simply, and asked Claude to stop and index every
+five turns. Version 2 is the Claude-native rebuild of
+[dsh-context-graph](https://github.com/William20100221/dsh-context-graph), whose tested matching core
+(relevance gate, multilingual tokenizer, time phrases, topic graph, builder prompt and its tolerant
+parser) it carries unchanged with that project's 98 tests. Around it:
 
-- keeps one graph per session (`c3n12`), so each topic knows which session and turn it came from,
-  and two windows in one project no longer mix their turns;
-- uses context-graph's tested relevance gate: evidence counted per word, Chinese and Japanese
-  word chains, code identifiers, plurals, a rising bar for long pastes, one slot per subject, a
-  coverage cut, replaced decisions resolved to the new one, time phrases, subjects and project labels;
-- indexes in the background on Haiku instead of interrupting Claude;
-- adds memory off, private, forget, secret masking, forks, catch-up indexing of sessions that
-  were closed early, recall by day, the memory-scout subagent, promote-to-CLAUDE.md, and
-  stores cited turns so recall survives transcript cleanup.
+- one graph per session (`c3n12`), so each topic knows which session and turn it came from;
+- indexing that never interrupts Claude: Haiku in the background, or no model at all;
+- every turn kept word for word, so a recall still works after transcripts are cleaned up;
+- one shared memory for all threads of a Claude project, and memory that outlasts Cowork tasks;
+- the memory map, the savings report and the benchmark;
+- memory off, private, forget, secret masking, forks, catch-up indexing of sessions closed early,
+  recall by day, the memory-scout subagent and promote-to-CLAUDE.md.
 
 ## Development
 
 ```
-npm test                       # 118 tests: the plugin's own and the upstream core's
+npm test                       # the plugin's tests and the upstream core's
+npm run bench                  # the token benchmark (bench/README.md)
 claude plugin validate .       # Claude Code's own manifest check
 claude --plugin-dir .          # try it without installing
 ```
 
-`docs/DESIGN.md` explains the design and the rules every part keeps. `src/core/` is the
-unchanged core of dsh-context-graph v0.18.0 (commit 6fd929c); update it by copying, never by
-editing in place.
+`docs/DESIGN.md` explains the design and the rules every part keeps. `src/core/` is the unchanged
+core of dsh-context-graph v0.18.0 (commit 6fd929c); update it by copying, never by editing in place.
+A release bumps `version` in `.claude-plugin/plugin.json`, `package.json` and `src/mcp.js`
+together: installed copies update only when that string changes.
 
 ## License
 

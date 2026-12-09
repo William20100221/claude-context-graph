@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { callModel, findClaude, indexerMode, spawnIndexer } from '../src/indexer.js'
+import { VERSION } from '../src/mcp.js'
 import { readGraph, readMeta } from '../src/store.js'
 import { sandbox, writeTranscript } from './helpers.js'
 
@@ -134,13 +135,20 @@ test('the plugin files are complete and consistent', () => {
   const market = JSON.parse(readFileSync(join(plugin, '.claude-plugin', 'marketplace.json'), 'utf8'))
   const pkg = JSON.parse(readFileSync(join(plugin, 'package.json'), 'utf8'))
   assert.equal(manifest.name, market.plugins[0].name)
-  assert.equal(manifest.version, market.plugins[0].version)
+  assert.ok(market.plugins[0].version === undefined || market.plugins[0].version === manifest.version, 'plugin.json carries the version')
   assert.equal(manifest.version, pkg.version)
+  assert.equal(manifest.version, VERSION, 'the MCP server reports the same version')
+  // The names v0.1 users already have: /plugin install context-graph@claude-context-graph (#9).
+  assert.equal(market.name, 'claude-context-graph')
+  assert.equal(manifest.name, 'context-graph')
+  for (const url of [manifest.homepage, manifest.repository]) assert.equal(url, 'https://github.com/William20100221/claude-context-graph')
   const hooks = JSON.parse(readFileSync(join(plugin, 'hooks', 'hooks.json'), 'utf8')).hooks
   assert.deepEqual(Object.keys(hooks).sort(), ['PreCompact', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'])
-  for (const command of ['status', 'stats', 'map', 'find', 'save', 'off', 'on', 'private', 'share', 'forget', 'promote']) {
+  for (const command of ['status', 'stats', 'map', 'view', 'find', 'save', 'off', 'on', 'private', 'share', 'forget', 'promote']) {
     const text = readFileSync(join(plugin, 'commands', `${command}.md`), 'utf8')
     assert.match(text, /^---\ndescription: /)
+    // claude.ai chat loads commands as skills without running their shell line: they say where they work.
+    assert.match(text, /this is not Claude Code or Cowork|outside Claude Code and Cowork/, `${command} says where it works`)
   }
   for (const user of ['off', 'on', 'private', 'share', 'forget']) assert.match(readFileSync(join(plugin, 'commands', `${user}.md`), 'utf8'), /disable-model-invocation: true/, `${user} is the user's switch, not Claude's`)
   assert.ok(existsSync(join(plugin, 'skills', 'memory', 'SKILL.md')))

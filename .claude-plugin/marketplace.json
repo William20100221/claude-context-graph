@@ -1,18 +1,17 @@
 {
-  "name": "context-graph-claude",
+  "name": "claude-context-graph",
+  "description": "context-graph: memory of past sessions for Claude Code, Cowork and Claude projects, with a visual map and measured token savings",
   "owner": {
-    "name": "William20100221"
-  },
-  "metadata": {
-    "description": "context-graph: memory of past sessions for Claude Code"
+    "name": "William20100221",
+    "url": "https://github.com/William20100221"
   },
   "plugins": [
     {
       "name": "context-graph",
       "source": "./",
-      "description": "Memory of past sessions for Claude Code: matching topics ride along with your prompt, Claude recalls exact earlier turns, compaction loses nothing, indexing runs quietly on Haiku.",
-      "version": "1.0.0",
-      "category": "productivity"
+      "description": "Memory of past sessions that saves tokens: matching topics ride along with your prompt, Claude recalls exact earlier turns, compaction loses nothing, threads of a Claude project share one memory, and /context-graph:view draws it as a map.",
+      "category": "productivity",
+      "tags": ["memory", "tokens", "recall", "knowledge-graph", "visualization"]
     }
   ]
 }

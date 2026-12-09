@@ -1,0 +1,165 @@
+/**
+ * Files under one project's memory folder (see config.js for where it is):
+ *
+ *   project.json                 { path, createdAt }: which folder this memory belongs to
+ *   cids.json                    { next, bySid: { <session id>: n } }: session numbers, c1, c2, ...
+ *   sessions/<sid>/meta.json     one session: number, title, summary, dates, progress, privacy flags
+ *   sessions/<sid>/topics.json   its topic graph (core/graph.js, version 2; refs are turn numbers)
+ *   sessions/<sid>/msgs.json     { v: 1, t: { "<turn>": { at, user, assistant } } }: the turns topics cite, word for word
+ *   state/current.json           the session the hooks saw last (slash commands and the MCP server fall back to it)
+ *   .lock                        held while a write is in progress
+ *
+ * Rules kept from context-graph: text is written before the graph that points at it; a damaged file
+ * is set aside (never overwritten blind); writes are atomic (temp file, then rename).
+ */
+import { existsSync } from 'node:fs'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+
+import { emptyGraph, normalizeGraph } from './core/graph.js'
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** A JSON file, or `fallback` when it is missing. A file that does not parse is moved aside as `.corrupt-<time>`. */
+export async function readJson(path, fallback) {
+  let raw
+  try {
+    raw = await readFile(path, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return fallback
+    throw error
+  }
+  try {
+    return JSON.parse(raw)
+  } catch {
+    // A write cut short leaves trailing junk after a complete object: keep the object.
+    const end = raw.lastIndexOf('}')
+    if (end > 0) {
+      try { return JSON.parse(raw.slice(0, end + 1)) } catch { /* set aside below */ }
+    }
+    await rename(path, `${path}.corrupt-${Date.now()}`).catch(() => {})
+    return fallback
+  }
+}
+
+export async function writeJson(path, value) {
+  await mkdir(dirname(path), { recursive: true })
+  const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  await writeFile(tmp, JSON.stringify(value), 'utf8')
+  // Windows refuses a rename over a file another process is reading for a moment: retry briefly.
+  for (let i = 0; ; i++) {
+    try {
+      await rename(tmp, path)
+      return
+    } catch (error) {
+      if (i >= 8 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) {
+        await rm(tmp, { force: true }).catch(() => {})
+        throw error
+      }
+      await sleep(25 * (i + 1))
+    }
+  }
+}
+
+/**
+ * Run `fn` while holding the project's lock (a directory, created atomically). A lock older than
+ * `staleMs` was left by a process that died and is taken over.
+ */
+export async function locked(root, fn, { staleMs = 30000, waitMs = 10000 } = {}) {
+  const lock = join(root, '.lock')
+  await mkdir(root, { recursive: true })
+  const start = Date.now()
+  for (;;) {
+    try {
+      await mkdir(lock)
+      break
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => 0)
+      if (age > staleMs) {
+        await rm(lock, { recursive: true, force: true }).catch(() => {})
+        continue
+      }
+      if (Date.now() - start > waitMs) throw new Error('context-graph: memory is busy (lock held); try again')
+      await sleep(30 + Math.random() * 40)
+    }
+  }
+  try {
+    return await fn()
+  } finally {
+    await rm(lock, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+const safe = (sid) => String(sid).replace(/[^\w.-]/g, '_').slice(0, 120)
+export const sessionDir = (root, sid) => join(root, 'sessions', safe(sid))
+
+export async function ensureProject(root, projectDir) {
+  const file = join(root, 'project.json')
+  if (!existsSync(file)) await writeJson(file, { path: projectDir, createdAt: new Date().toISOString() })
+}
+
+export async function readMeta(root, sid) {
+  const meta = await readJson(join(sessionDir(root, sid), 'meta.json'), undefined)
+  return meta && typeof meta === 'object' ? meta : undefined
+}
+
+export const writeMeta = (root, sid, meta) => writeJson(join(sessionDir(root, sid), 'meta.json'), meta)
+
+/** Change a session's meta under the lock; `fn` gets the current meta (or a fresh one) and returns the new one. */
+export function updateMeta(root, sid, fn) {
+  return locked(root, async () => {
+    const before = (await readMeta(root, sid)) ?? { sid }
+    const after = await fn(structuredClone(before))
+    if (after) await writeMeta(root, sid, after)
+    return after ?? before
+  })
+}
+
+export async function readGraph(root, sid) {
+  return normalizeGraph(await readJson(join(sessionDir(root, sid), 'topics.json'), emptyGraph()))
+}
+
+export const writeGraph = (root, sid, graph) => writeJson(join(sessionDir(root, sid), 'topics.json'), graph)
+
+export async function readMsgs(root, sid) {
+  const value = await readJson(join(sessionDir(root, sid), 'msgs.json'), undefined)
+  return value?.v === 1 && value.t && typeof value.t === 'object' ? value : { v: 1, t: {} }
+}
+
+export const writeMsgs = (root, sid, msgs) => writeJson(join(sessionDir(root, sid), 'msgs.json'), msgs)
+
+/** The session's number, given on first use (call under the lock). */
+export async function cidFor(root, sid) {
+  const file = join(root, 'cids.json')
+  const cids = await readJson(file, { next: 1, bySid: {} })
+  if (!cids.bySid || typeof cids.bySid !== 'object') cids.bySid = {}
+  if (Number.isInteger(cids.bySid[sid])) return cids.bySid[sid]
+  const used = Object.values(cids.bySid).filter(Number.isInteger)
+  const n = Math.max(Number.isInteger(cids.next) ? cids.next : 1, used.length ? Math.max(...used) + 1 : 1)
+  cids.bySid[sid] = n
+  cids.next = n + 1
+  await writeJson(file, cids)
+  return n
+}
+
+/** Every stored session: [{ sid, meta }], skipping folders without a readable meta. */
+export async function listSessions(root) {
+  let names
+  try {
+    names = await readdir(join(root, 'sessions'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+  const out = []
+  for (const name of names) {
+    const meta = await readJson(join(root, 'sessions', name, 'meta.json'), undefined)
+    if (meta && typeof meta === 'object' && meta.sid) out.push({ sid: meta.sid, meta })
+  }
+  return out
+}
+
+export async function deleteSession(root, sid) {
+  await rm(sessionDir(root, sid), { recursive: true, force: true })
+}

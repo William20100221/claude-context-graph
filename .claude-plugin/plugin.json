@@ -1,18 +1,13 @@
 {
   "name": "context-graph",
-  "version": "0.1.0",
-  "description": "Memory graph of past conversations for Claude Code: each session starts with a short map of earlier decisions, each prompt gets the few matching topics, and Claude recalls exact earlier turns on demand instead of re-reading or re-explaining them.",
+  "version": "1.0.0",
+  "description": "Memory of past sessions for Claude Code: each project keeps a graph of the decisions, facts and files its sessions settled. Matching topics ride along with your prompt (no model call), Claude recalls exact earlier turns on demand, a compaction loses nothing, and indexing runs quietly on Haiku with your own sign-in.",
   "author": {
-    "name": "William20100221"
+    "name": "William20100221",
+    "url": "https://github.com/William20100221"
   },
-  "homepage": "https://github.com/William20100221/claude-context-graph",
-  "repository": "https://github.com/William20100221/claude-context-graph",
+  "homepage": "https://github.com/William20100221/context-graph-claude",
+  "repository": "https://github.com/William20100221/context-graph-claude",
   "license": "MIT",
-  "keywords": [
-    "memory",
-    "context",
-    "tokens",
-    "knowledge-graph",
-    "recall"
-  ]
+  "keywords": ["memory", "context", "recall", "knowledge-graph", "tokens", "compaction", "mcp"]
 }

@@ -1,14 +1,18 @@
 {
-  "name": "claude-context-graph",
+  "name": "context-graph-claude",
   "owner": {
     "name": "William20100221"
+  },
+  "metadata": {
+    "description": "context-graph: memory of past sessions for Claude Code"
   },
   "plugins": [
     {
       "name": "context-graph",
       "source": "./",
-      "description": "Memory graph of past conversations for Claude Code: each session starts with a short map of earlier decisions, each prompt gets the few matching topics, and Claude recalls exact earlier turns on demand instead of re-reading or re-explaining them.",
-      "version": "0.1.0"
+      "description": "Memory of past sessions for Claude Code: matching topics ride along with your prompt, Claude recalls exact earlier turns, compaction loses nothing, indexing runs quietly on Haiku.",
+      "version": "1.0.0",
+      "category": "productivity"
     }
   ]
 }

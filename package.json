@@ -5,8 +5,8 @@
   "type": "module",
   "description": "context-graph: memory of past sessions as a Claude Code plugin (hooks, MCP server, skill, commands, subagent) for Claude Code, Cowork and Claude projects. Install it as a plugin; this file only runs the tests and the benchmark.",
   "scripts": {
-    "test": "node --test test/*.test.js test/upstream/*.test.js",
-    "test:plugin": "node --test test/*.test.js",
+    "test": "node test/run.mjs",
+    "test:plugin": "node test/run.mjs test",
     "bench": "node scripts/bench.mjs"
   },
   "engines": {

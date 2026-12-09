@@ -1,13 +1,22 @@
 /**
  * Where memory lives and the settings that shape it.
  *
- * Memory is kept outside the project, under `~/.claude/context-graph/projects/<slug>/`, so it is
- * never committed by accident and survives plugin updates. One folder per project folder: every
- * Claude Code session started in that folder (CLI, desktop app, IDE) shares it.
- * `CONTEXT_GRAPH_HOME` moves the whole store (tests use it).
+ * On a computer, memory is kept outside the project, under `~/.claude/context-graph/projects/<slug>/`,
+ * so it is never committed by accident and survives plugin updates. One folder per project folder:
+ * every Claude Code session started in that folder (CLI, desktop app, IDE) shares it.
+ *
+ * In a Claude project (#5), every thread runs in its own cloud container that is thrown away later,
+ * and threads clone repositories wherever they like; what they share is the project's files folder.
+ * So there, memory is ONE folder for the whole project: `/mnt/project-files/.context-graph/`. Each
+ * session writes only its own files in it; what belongs to one machine (which session is current,
+ * the lock, the indexer's notes) stays in `~/.claude/context-graph/shared-state/`.
+ *
+ * `CONTEXT_GRAPH_HOME` moves the local store (tests use it); `CONTEXT_GRAPH_PROJECT_FILES` names the
+ * shared folder (default /mnt/project-files); `CONTEXT_GRAPH_SHARED=0`, or `"shareProjectMemory": false`
+ * in a config file, keeps a thread's memory to itself.
  */
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
@@ -45,7 +54,9 @@ export const DEFAULTS = Object.freeze({
   /** Overrides the indexer command: an array, the prompt goes to its stdin, the answer comes from its stdout. */
   indexCommand: null,
   /** Store the cited turns word for word, so recall works after Claude Code deletes old transcripts. */
-  keepSources: true
+  keepSources: true,
+  /** In a Claude project, one memory for all its threads, in the project's files (see above). */
+  shareProjectMemory: true
 })
 
 export const INDEXERS = ['auto', 'haiku', 'local', 'self', 'off']
@@ -70,6 +81,30 @@ export function projectSlug(dir) {
 
 export const projectRoot = (dir, env = process.env) => join(home(env), 'projects', projectSlug(dir))
 
+/** The Claude project's shared memory folder, when this session runs in a Claude project thread. */
+export function sharedRoot(env = process.env) {
+  if (env.CONTEXT_GRAPH_SHARED === '0' || env.CLAUDE_CODE_PROJECTS_SESSION !== '1') return undefined
+  const files = env.CONTEXT_GRAPH_PROJECT_FILES || '/mnt/project-files'
+  return existsSync(files) ? join(files, '.context-graph') : undefined
+}
+
+/** The memory folder a session in `dir` uses: the project's shared one in a Claude project thread, else its own. */
+export function memoryRoot(dir, env = process.env, cfg) {
+  const shared = (cfg?.shareProjectMemory ?? true) ? sharedRoot(env) : undefined
+  return shared ?? projectRoot(dir, env)
+}
+
+export const isShared = (root, env = process.env) => Boolean(root) && root === sharedRoot(env)
+
+/**
+ * What belongs to this machine, not to the memory: which session the hooks saw last, the
+ * indexer's notes, its log. Inside the memory folder on a computer; on the machine itself for a
+ * shared memory, which other machines write too.
+ */
+export function stateDir(root, env = process.env) {
+  return isShared(root, env) ? join(home(env), 'shared-state', createHash('sha1').update(root).digest('hex').slice(0, 10)) : join(root, 'state')
+}
+
 function readJsonSync(path) {
   try {
     const value = JSON.parse(readFileSync(path, 'utf8'))
@@ -81,12 +116,15 @@ function readJsonSync(path) {
 
 /**
  * Settings, later ones winning: defaults, `~/.claude/context-graph/config.json` (yours, every
- * project), `<project>/.claude/context-graph.json` (the project's, may be committed). Unknown keys
- * and values of the wrong type are ignored.
+ * project), in a Claude project `/mnt/project-files/.context-graph/config.json` (every thread of
+ * it), `<project>/.claude/context-graph.json` (the repository's, may be committed). Unknown keys and
+ * values of the wrong type are ignored.
  */
 export function loadConfig(projectDir, env = process.env) {
   const out = { ...DEFAULTS }
-  for (const layer of [readJsonSync(join(home(env), 'config.json')), projectDir ? readJsonSync(join(projectDir, '.claude', 'context-graph.json')) : {}]) {
+  const shared = sharedRoot(env)
+  // In a Claude project, `.context-graph/config.json` in the project's files sets every thread.
+  for (const layer of [readJsonSync(join(home(env), 'config.json')), shared ? readJsonSync(join(shared, 'config.json')) : {}, projectDir ? readJsonSync(join(projectDir, '.claude', 'context-graph.json')) : {}]) {
     for (const [key, value] of Object.entries(layer)) {
       if (!Object.hasOwn(DEFAULTS, key)) continue
       const want = DEFAULTS[key] === null ? 'object' : typeof DEFAULTS[key]

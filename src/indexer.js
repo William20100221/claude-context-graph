@@ -16,15 +16,16 @@ import { spawn } from 'node:child_process'
 import { readFileSync, statSync } from 'node:fs'
 import { mkdir, open, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 
 import { builderPrompt, parseBuilderOutput, planSpan } from './core/builder.js'
 import { mergeDelta } from './core/graph.js'
 import { mergeParts } from './core/labels.js'
+import { isShared, stateDir } from './config.js'
 import { localIndex } from './local-indexer.js'
 import { indexable } from './memory.js'
 import { redactSecrets } from './redact.js'
-import { cidFor, listSessions, locked, readGraph, readJson, readMeta, readMsgs, sessionDir, writeGraph, writeJson, writeMeta, writeMsgs } from './store.js'
+import { assignCid, listSessions, locked, readGraph, readJson, readMeta, readMsgs, sessionDir, writeGraph, writeJson, writeMeta, writeMsgs } from './store.js'
 import { answerTurns } from './turns.js'
 
 /** Set in the indexer's own `claude -p` so this plugin's hooks there do nothing (no loops). */
@@ -56,22 +57,25 @@ export const SIGN_IN_ERROR = /not signed in|sign(?:ed)?[ -]?in|log(?:ged)?[ -]?i
 /** After a sign-in error, `auto` indexes locally for this long before it tries `claude -p` again. */
 export const SIGN_IN_RETRY_MS = 24 * 3600000
 
-const statePath = (root) => join(root, 'state', 'indexer.json')
+const statePath = (root, env) => join(stateDir(root, env), 'indexer.json')
+
+/** Where the background indexer writes what it did: on this machine (config.js stateDir) for a shared memory. */
+export const indexLogPath = (root, env = process.env) => (isShared(root, env) ? join(stateDir(root, env), 'index.log') : join(root, 'index.log'))
 
 /** What the project's indexing learned about this machine: { signInFailedAt, signInError }. */
-export function readIndexerState(root) {
+export function readIndexerState(root, env = process.env) {
   if (!root) return {}
   try {
-    const value = JSON.parse(readFileSync(statePath(root), 'utf8'))
+    const value = JSON.parse(readFileSync(statePath(root, env), 'utf8'))
     return value && typeof value === 'object' ? value : {}
   } catch {
     return {}
   }
 }
 
-export async function noteSignInFailure(root, message, at = new Date().toISOString()) {
-  const state = await readJson(statePath(root), {})
-  await writeJson(statePath(root), { ...(state && typeof state === 'object' ? state : {}), signInFailedAt: at, signInError: String(message).slice(0, 200) })
+export async function noteSignInFailure(root, message, at = new Date().toISOString(), env = process.env) {
+  const state = await readJson(statePath(root, env), {})
+  await writeJson(statePath(root, env), { ...(state && typeof state === 'object' ? state : {}), signInFailedAt: at, signInError: String(message).slice(0, 200) })
 }
 
 /**
@@ -209,13 +213,13 @@ export async function indexSession({ root, sid, cfg, call, now = () => new Date(
     if (turns.length === 0) return { skipped: meta.transcript ? 'no turns in the transcript yet' : 'transcript not found' }
     let pending = indexable(meta, turns)
     if (pending.length === 0) return { skipped: 'nothing new to index' }
-    let use = mode ?? (indexerMode(cfg, env, readIndexerState(root)) === 'local' ? 'local' : 'haiku')
+    let use = mode ?? (indexerMode(cfg, env, readIndexerState(root, env)) === 'local' ? 'local' : 'haiku')
     const model = call ?? ((p) => callModel(p, cfg, env))
     let rounds = 0
     let last
     // A long backlog is read in several calls, oldest first; `all` keeps going until it is done.
     do {
-      const result = await indexSpan({ root, sid, cfg, call: model, now, pending, mode: use, fallback: cfg.indexer === 'auto' && !cfg.indexCommand })
+      const result = await indexSpan({ root, sid, cfg, call: model, now, pending, mode: use, env, fallback: cfg.indexer === 'auto' && !cfg.indexCommand })
       if (result.mode) use = result.mode
       last = result
       if (result.error || !result.indexed) break
@@ -230,7 +234,7 @@ export async function indexSession({ root, sid, cfg, call, now = () => new Date(
 /** What the indexers read of a turn: masked, the same for the model and for local indexing. */
 const masked = (cfg) => (text) => (cfg.redact ? redactSecrets(String(text ?? '')) : String(text ?? ''))
 
-async function indexSpan({ root, sid, cfg, call, now, pending, mode, fallback }) {
+async function indexSpan({ root, sid, cfg, call, now, pending, mode, env, fallback }) {
   const clean = masked(cfg)
   const meta0 = await readMeta(root, sid)
   const graph0 = await readGraph(root, sid)
@@ -267,8 +271,8 @@ async function indexSpan({ root, sid, cfg, call, now, pending, mode, fallback })
   } catch (error) {
     if (fallback && SIGN_IN_ERROR.test(error.message)) {
       // claude -p cannot run here: index this span without a model now, and the next ones too.
-      await noteSignInFailure(root, error.message).catch(() => {})
-      return indexSpan({ root, sid, cfg, call, now, pending, mode: 'local' })
+      await noteSignInFailure(root, error.message, undefined, env).catch(() => {})
+      return indexSpan({ root, sid, cfg, call, now, pending, mode: 'local', env })
     }
     await bumpFailure(root, sid, error.message)
     return { error: error.message }
@@ -323,7 +327,7 @@ async function commit({ root, sid, cfg, now, pending, lastTurn, parsed, refsOf, 
       await writeMsgs(root, sid, msgs)
     }
     await writeGraph(root, sid, graph)
-    if (!Number.isInteger(meta.cid)) meta.cid = await cidFor(root, sid)
+    await assignCid(root, sid, meta)
     if (parsed.summary) meta.summary = parsed.summary
     if (parsed.subject) meta.subject = parsed.subject
     if (parsed.type) meta.type = parsed.type
@@ -354,12 +358,13 @@ async function bumpFailure(root, sid, message) {
 
 /**
  * Start `scripts/index.mjs` for a session, detached, so the hook returns at once and the indexing
- * outlives it. Its output goes to `<root>/index.log`.
+ * outlives it. Its output goes to indexLogPath (`<root>/index.log` on a computer).
  */
 export async function spawnIndexer({ pluginRoot, root, sid, projectDir, env = process.env }) {
   const script = join(pluginRoot, 'scripts', 'index.mjs')
-  await mkdir(root, { recursive: true })
-  const log = await open(join(root, 'index.log'), 'a')
+  const logPath = indexLogPath(root, env)
+  await mkdir(dirname(logPath), { recursive: true })
+  const log = await open(logPath, 'a')
   try {
     const child = spawn(process.execPath, [script, '--root', root, '--sid', sid, '--project', projectDir], {
       detached: true,

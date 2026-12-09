@@ -2,18 +2,21 @@
  * Files under one project's memory folder (see config.js for where it is):
  *
  *   project.json                 { path, createdAt }: which folder this memory belongs to
- *   cids.json                    { next, bySid: { <session id>: n } }: session numbers, c1, c2, ...
+ *   cids.json                    { next, bySid: { <session id>: n } }: session numbers handed out, c1, c2, ...
+ *                                (each session's meta.json holds its own number, which is what counts)
  *   sessions/<sid>/meta.json     one session: number, title, summary, dates, progress, privacy flags
  *   sessions/<sid>/topics.json   its topic graph (core/graph.js, version 2; refs are turn numbers)
  *   sessions/<sid>/msgs.json     { v: 1, t: { "<turn>": { at, user, assistant } } }: the turns topics cite, word for word
- *   state/current.json           the session the hooks saw last (slash commands and the MCP server fall back to it)
- *   .lock                        held while a write is in progress
+ *   state/current.json           the session the hooks saw last (slash commands and the MCP server fall back to it);
+ *                                for a shared memory this lives on the machine (config.js stateDir)
+ *   .lock-<host>                 held while a write is in progress on that machine
  *
  * Rules kept from context-graph: text is written before the graph that points at it; a damaged file
  * is set aside (never overwritten blind); writes are atomic (temp file, then rename).
  */
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { emptyGraph, normalizeGraph } from './core/graph.js'
@@ -35,8 +38,11 @@ export async function readJson(path, fallback) {
     // A write cut short leaves trailing junk after a complete object: keep the object.
     const end = raw.lastIndexOf('}')
     if (end > 0) {
-      try { return JSON.parse(raw.slice(0, end + 1)) } catch { /* set aside below */ }
+      try { return JSON.parse(raw.slice(0, end + 1)) } catch { /* read again below */ }
     }
+    // A network folder can serve a file that is still arriving: read once more before giving up on it.
+    await sleep(60)
+    try { return JSON.parse(await readFile(path, 'utf8')) } catch { /* set aside */ }
     await rename(path, `${path}.corrupt-${Date.now()}`).catch(() => {})
     return fallback
   }
@@ -62,11 +68,18 @@ export async function writeJson(path, value) {
 }
 
 /**
+ * The lock's name. One per machine: every process on it takes the same lock, while machines that
+ * share one memory folder (threads of a Claude project) never wait on each other's, nor on one a
+ * machine that went away left behind. They write different files anyway: each session its own.
+ */
+const lockName = `.lock-${hostname().replace(/[^\w.-]/g, '_').slice(0, 60) || 'host'}`
+
+/**
  * Run `fn` while holding the project's lock (a directory, created atomically). A lock older than
  * `staleMs` was left by a process that died and is taken over.
  */
 export async function locked(root, fn, { staleMs = 30000, waitMs = 10000 } = {}) {
-  const lock = join(root, '.lock')
+  const lock = join(root, lockName)
   await mkdir(root, { recursive: true })
   const start = Date.now()
   for (;;) {
@@ -129,18 +142,67 @@ export async function readMsgs(root, sid) {
 
 export const writeMsgs = (root, sid, msgs) => writeJson(join(sessionDir(root, sid), 'msgs.json'), msgs)
 
-/** The session's number, given on first use (call under the lock). */
-export async function cidFor(root, sid) {
+/**
+ * A new session number (call under the lock): the next after every number handed out, whether
+ * cids.json recorded it or only the session's own meta did. In a shared memory two machines can
+ * write cids.json at the same moment and one write is lost; the metas still hold both numbers.
+ */
+export async function cidFor(root, sid, { fresh = false } = {}) {
   const file = join(root, 'cids.json')
-  const cids = await readJson(file, { next: 1, bySid: {} })
+  let cids = await readJson(file, { next: 1, bySid: {} })
+  if (!cids || typeof cids !== 'object' || Array.isArray(cids)) cids = { next: 1, bySid: {} }
   if (!cids.bySid || typeof cids.bySid !== 'object') cids.bySid = {}
-  if (Number.isInteger(cids.bySid[sid])) return cids.bySid[sid]
-  const used = Object.values(cids.bySid).filter(Number.isInteger)
+  if (!fresh && Number.isInteger(cids.bySid[sid])) return cids.bySid[sid]
+  const taken = Object.entries(cids.bySid).filter(([other]) => other !== sid).map(([, n]) => n)
+  for (const { sid: other, meta } of await listSessions(root)) if (other !== sid && Number.isInteger(meta.cid)) taken.push(meta.cid)
+  if (fresh && Number.isInteger(cids.bySid[sid])) taken.push(cids.bySid[sid])
+  const used = taken.filter(Number.isInteger)
   const n = Math.max(Number.isInteger(cids.next) ? cids.next : 1, used.length ? Math.max(...used) + 1 : 1)
   cids.bySid[sid] = n
   cids.next = n + 1
   await writeJson(file, cids)
   return n
+}
+
+/** Give a meta its session number if it has none (call under the lock). */
+export async function assignCid(root, sid, meta) {
+  if (!Number.isInteger(meta.cid)) {
+    meta.cid = await cidFor(root, sid)
+    meta.cidAt = new Date().toISOString()
+  }
+  return meta
+}
+
+const firstTaken = (a, b) => String(a.cidAt ?? a.startedAt ?? '').localeCompare(String(b.cidAt ?? b.startedAt ?? '')) || String(a.sid).localeCompare(String(b.sid))
+
+/** The live session that holds number `cid`: when two took it at once, the one that took it first. */
+export async function sessionWithCid(root, cid, sessions) {
+  const holders = (sessions ?? (await listSessions(root))).filter((s) => s.meta.cid === cid && !s.meta.forgotten)
+  return holders.sort((a, b) => firstTaken(a.meta, b.meta))[0]
+}
+
+/**
+ * Two sessions that took the same number at once (threads of a Claude project write the shared
+ * folder at the same moment): the one that took it first keeps it and the other takes the next
+ * free number. Returns { from, to } when this session's number changed.
+ */
+export async function settleCid(root, sid) {
+  const sessions = await listSessions(root)
+  const me = sessions.find((s) => s.sid === sid)?.meta
+  if (!Number.isInteger(me?.cid)) return undefined
+  if ((await sessionWithCid(root, me.cid, sessions))?.sid === sid) return undefined
+  return locked(root, async () => {
+    const m = await readMeta(root, sid)
+    if (!m || m.cid !== me.cid) return undefined
+    const from = m.cid
+    m.cid = await cidFor(root, sid, { fresh: true })
+    m.cidAt = new Date().toISOString()
+    m.renumbered = { from, to: m.cid, at: m.cidAt }
+    // The new number is announced with the next memory note.
+    if (m.ctx) m.ctx.toldSelf = false
+    await writeMeta(root, sid, m)
+    return { from, to: m.cid }
+  })
 }
 
 /** Every stored session: [{ sid, meta }], skipping folders without a readable meta. */

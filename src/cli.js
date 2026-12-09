@@ -17,9 +17,9 @@ import { join } from 'node:path'
 import { memoryOn, sharedOn } from './core/chat.js'
 import { emptyGraph } from './core/graph.js'
 import { renderMap } from './core/render.js'
-import { loadConfig, projectRoot } from './config.js'
+import { loadConfig, memoryRoot } from './config.js'
 import { currentSid, sidOfChat } from './current.js'
-import { chooseIndexer, findClaude, indexSession, readIndexerState } from './indexer.js'
+import { chooseIndexer, findClaude, indexLogPath, indexSession, readIndexerState } from './indexer.js'
 import { indexable, loadViews } from './memory.js'
 import { selfIndexRequest } from './hooks.js'
 import { listSessions, locked, readGraph, readMeta, sessionDir, writeGraph, writeMeta, writeMsgs } from './store.js'
@@ -40,8 +40,8 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
   const explicit = argValue(args, '--session')
   const [command = 'status', ...rest] = args
   const projectDir = env.CLAUDE_PROJECT_DIR || cwd
-  const root = projectRoot(projectDir, env)
   const cfg = loadConfig(projectDir, env)
+  const root = memoryRoot(projectDir, env, cfg)
   // An unexpanded ${CLAUDE_SESSION_ID} (older Claude Code) is no session id.
   const given = explicit && !/^\$|^\s*$/.test(explicit) ? explicit : undefined
   const sid = given ?? (await currentSid(root, { env }))
@@ -54,7 +54,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       const sessions = (await listSessions(root)).filter((s) => !s.meta.forgotten)
       let topics = 0
       for (const s of sessions) topics += Object.keys((await readGraph(root, s.sid)).nodes).length
-      const choice = chooseIndexer(cfg, env, readIndexerState(root))
+      const choice = chooseIndexer(cfg, env, readIndexerState(root, env))
       const lines = [
         `context-graph memory for ${projectDir}`,
         `${plural(sessions.filter((s) => Number.isInteger(s.meta.cid)).length, 'session')}, ${plural(topics, 'topic')} · stored in ${root}`
@@ -74,7 +74,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
           : choice.mode === 'self' ? `Indexing: Claude saves its own turns every ${every} (${choice.reason})` : `Indexing: off (${choice.reason})`)
       const failing = sessions.map((s) => s.meta).filter((m) => m.lastError).sort((a, b) => String(b.lastError.at).localeCompare(String(a.lastError.at)))[0]
       if (failing) lines.push(`Last indexing problem (${failing.cid ? `c${failing.cid}` : 'a session'}, ${failing.lastError.at.slice(0, 16).replace('T', ' ')}): ${failing.lastError.message}`)
-      const log = join(root, 'index.log')
+      const log = indexLogPath(root, env)
       if (existsSync(log)) {
         const tail = readFileSync(log, 'utf8').trim().split('\n').slice(-3)
         if (tail[0]) lines.push('Index log (last lines):', ...tail.map((l) => `  ${l.slice(0, 200)}`))
@@ -97,22 +97,22 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
     case 'save': {
       if (!meta) return 'Nothing to save yet: this session has not been recorded (send a message first).'
       if (!memoryOn(meta)) return 'Memory is off in this session; /context-graph:on turns it back on.'
-      const { mode } = chooseIndexer(cfg, env, readIndexerState(root))
+      const { mode } = chooseIndexer(cfg, env, readIndexerState(root, env))
       const turns = await turnsOf(meta)
       const pending = indexable(meta, turns)
       if (pending.length === 0) return `Nothing new to save: all ${plural(turns.length, 'turn')} of ${name} are indexed.`
       if (mode === 'self' || mode === 'off') {
         const marked = await locked(root, async () => {
           const m = await readMeta(root, sid)
-          const { cidFor } = await import('./store.js')
-          m.cid ??= await cidFor(root, sid)
+          const { assignCid } = await import('./store.js')
+          await assignCid(root, sid, m)
           m.askedThrough = pending.at(-1).turn
           await writeMeta(root, sid, m)
           return m
         })
         return selfIndexRequest(marked, await readGraph(root, sid), pending)
       }
-      const result = await indexSession({ root, sid, cfg, all: true, ...(call ? { call } : {}) })
+      const result = await indexSession({ root, sid, cfg, all: true, env, ...(call ? { call } : {}) })
       if (result.error) return `Indexing failed: ${result.error}`
       if (result.skipped) return `Nothing indexed: ${result.skipped}.`
       return `Indexed turns t${result.indexed[0]}-t${result.indexed[1]} of ${name}${result.mode === 'local' ? ' (without a model)' : ''}: ${plural(result.created, 'new topic')}, ${plural(result.topics, 'topic')} in this session.`

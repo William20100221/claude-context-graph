@@ -22,16 +22,14 @@ import { clipTokens, estimateTokens } from './core/text.js'
 import { parseTimeRange } from './core/time.js'
 import { formatTopicSource, inGap, loadViews } from './memory.js'
 import { redactSecrets } from './redact.js'
-import { cidFor, listSessions, locked, readGraph, readMeta, readMsgs, updateMeta, writeGraph, writeMeta, writeMsgs } from './store.js'
+import { assignCid, locked, readGraph, readMeta, readMsgs, sessionWithCid, updateMeta, writeGraph, writeMeta, writeMsgs } from './store.js'
 import { humanTurns, readTranscript, turnsWithAnswers, turnText } from './transcript.js'
 
 const ok = (text) => ({ text })
 const fail = (text) => ({ text, isError: true })
 const ID = /^(?:c(\d+))?(?:n(\d+)|t(\d+))?$/i
 
-async function sessionByCid(root, cid) {
-  return (await listSessions(root)).find((s) => s.meta.cid === cid && !s.meta.forgotten)
-}
+const sessionByCid = (root, cid) => sessionWithCid(root, cid)
 
 /** Count a recall against the asking session and note the ids it now holds. */
 async function noteRecall(root, sid, ids, text) {
@@ -184,7 +182,7 @@ export async function remember(root, askerSid, { chat, summary, topics, nodes, e
     }
     if (cfg.keepSources) await writeMsgs(root, sid, msgs)
     await writeGraph(root, sid, graph)
-    m.cid ??= await cidFor(root, sid)
+    await assignCid(root, sid, m)
     if (typeof summary === 'string' && summary.trim()) m.summary = summary.replace(/\s+/g, ' ').trim().slice(0, 160)
     const highest = Math.max(0, ...valid.flatMap((n) => n.msgs))
     // In self mode the request covered every turn up to the one asked through.

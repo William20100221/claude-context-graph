@@ -5,7 +5,7 @@
  */
 import readline from 'node:readline'
 
-import { loadConfig, projectRoot } from './config.js'
+import { loadConfig, memoryRoot } from './config.js'
 import { currentSid } from './current.js'
 import { recall, remember, search, TOOLS } from './tools.js'
 
@@ -26,7 +26,8 @@ function withAliases(name, args) {
 export function handlerFor({ env = process.env, cwd = () => process.cwd(), ppid = process.ppid } = {}) {
   const where = () => {
     const projectDir = env.CLAUDE_PROJECT_DIR || cwd()
-    return { projectDir, root: projectRoot(projectDir, env), cfg: loadConfig(projectDir, env) }
+    const cfg = loadConfig(projectDir, env)
+    return { projectDir, root: memoryRoot(projectDir, env, cfg), cfg }
   }
   return async function handle(msg) {
     switch (msg.method) {

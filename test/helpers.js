@@ -10,7 +10,8 @@ export function sandbox(config = {}) {
   const home = join(base, 'home')
   const project = join(base, 'project')
   mkdirSync(project, { recursive: true })
-  const env = { CONTEXT_GRAPH_HOME: home, CLAUDE_PROJECT_DIR: project, PATH: '' }
+  // Hermetic: a test never sees the machine's own cloud or Claude project settings.
+  const env = { CONTEXT_GRAPH_HOME: home, CLAUDE_PROJECT_DIR: project, PATH: '', CLAUDE_CODE_REMOTE: '', CLAUDE_CODE_PROJECTS_SESSION: '', CONTEXT_GRAPH_PROJECT_FILES: join(base, 'no-project-files') }
   mkdirSync(home, { recursive: true })
   writeFileSync(join(home, 'config.json'), JSON.stringify({ indexer: 'haiku', ...config }))
   return { base, home, project, env, root: projectRoot(project, env), cfg: { ...DEFAULTS, indexer: 'haiku', ...config } }

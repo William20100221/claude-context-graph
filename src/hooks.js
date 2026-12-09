@@ -17,11 +17,11 @@
 import { memoryOn } from './core/chat.js'
 import { surfaceNodes } from './core/graph.js'
 import { estimateTokens, sliceChars } from './core/text.js'
-import { loadConfig, projectDirOf, projectRoot } from './config.js'
+import { loadConfig, memoryRoot, projectDirOf } from './config.js'
 import { noteCurrent, sweepPointers } from './current.js'
 import { CHILD_ENV, chooseIndexer, indexSession, readIndexerState, spawnIndexer } from './indexer.js'
 import { blockFor, inGap, indexable, loadViews, sameLine, startNote } from './memory.js'
-import { cidFor, ensureProject, listSessions, locked, readGraph, readMeta, updateMeta, writeMeta } from './store.js'
+import { assignCid, ensureProject, listSessions, locked, readGraph, readMeta, settleCid, updateMeta, writeMeta } from './store.js'
 import { firstKey, promptTurnText, titleOf } from './transcript.js'
 import { noteAnswer, noteNonTurn, notePrompt, promptTurns } from './turns.js'
 
@@ -149,11 +149,11 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
   const sid = String(input?.session_id ?? '')
   if (!sid) return undefined
   const projectDir = projectDirOf(input, env)
-  const root = projectRoot(projectDir, env)
   const cfg = loadConfig(projectDir, env)
+  const root = memoryRoot(projectDir, env, cfg)
   await ensureProject(root, projectDir)
   await noteCurrent(root, { sid, transcript: input.transcript_path }, env)
-  const { mode } = chooseIndexer(cfg, env, readIndexerState(root))
+  const { mode } = chooseIndexer(cfg, env, readIndexerState(root, env))
   const spawnFor = start ?? ((target) => spawnIndexer({ pluginRoot, root, sid: target, projectDir, env }))
   // Local indexing takes milliseconds, so it runs right here: nothing waits on a background process
   // that a cloud container may stop.
@@ -180,7 +180,7 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
       if (memoryOn(meta)) text = startNote(await loadViews(root, sid), meta)
     }
     if (indexing) await catchUp(root, sid, cfg, startIndex).catch(() => {})
-    if (Math.random() < 0.05) await sweepPointers(root).catch(() => {})
+    if (Math.random() < 0.05) await sweepPointers(root, undefined, env).catch(() => {})
     return context('SessionStart', text)
   }
 
@@ -194,16 +194,23 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
     if (!Number.isInteger(meta.cid)) {
       meta = await locked(root, async () => {
         const m = await readMeta(root, sid)
-        m.cid ??= await cidFor(root, sid)
+        await assignCid(root, sid, m)
         await writeMeta(root, sid, m)
         return m
       })
     }
+    // Two threads of a Claude project may have taken the same number at once: the later one moves (#5).
+    if (await settleCid(root, sid).catch(() => undefined)) meta = (await readMeta(root, sid)) ?? meta
     const c = meta.ctx ?? freshCtx()
     const ctx = { shown: new Set(c.shown), listed: c.listed, toldSelf: c.toldSelf, hinted: new Set(c.hinted) }
     const block = await blockFor({ root, sid, meta, prompt, cfg, ctx })
-    if (!block.text) return undefined
+    const moved = meta.renumbered && !meta.renumbered.told ? `[context-graph] Another session took c${meta.renumbered.from} at the same moment, so this chat is now c${meta.renumbered.to} in memory: its topics are c${meta.renumbered.to}n…, its turns c${meta.renumbered.to}t….` : ''
+    if (!block.text && !moved) return undefined
+    block.text = [moved, block.text].filter(Boolean).join('\n\n')
+    block.ids ??= []
+    block.hinted ??= []
     await updateMeta(root, sid, (m) => {
+      if (m.renumbered) m.renumbered.told = true
       const cur = m.ctx ?? freshCtx()
       m.ctx = {
         shown: [...new Set([...cur.shown, ...block.ids])].slice(-400),
@@ -237,7 +244,7 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
     if (pending.length < cfg.indexEveryTurns) return undefined
     const marked = await locked(root, async () => {
       const m = await readMeta(root, sid)
-      m.cid ??= await cidFor(root, sid)
+      await assignCid(root, sid, m)
       // Asked once: an ignored request is not repeated every turn (/context-graph:save asks again).
       m.askedThrough = pending.at(-1).turn
       await writeMeta(root, sid, m)

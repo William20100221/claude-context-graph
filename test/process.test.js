@@ -138,6 +138,8 @@ test('the plugin files are complete and consistent', () => {
   assert.ok(market.plugins[0].version === undefined || market.plugins[0].version === manifest.version, 'plugin.json carries the version')
   assert.equal(manifest.version, pkg.version)
   assert.equal(manifest.version, VERSION, 'the MCP server reports the same version')
+  // Merging a new version into main publishes it as a GitHub release with these notes (#14).
+  assert.ok(existsSync(join(plugin, 'docs', 'releases', `v${manifest.version}.md`)), `docs/releases/v${manifest.version}.md holds the release notes`)
   // The names v0.1 users already have: /plugin install context-graph@claude-context-graph (#9).
   assert.equal(market.name, 'claude-context-graph')
   assert.equal(manifest.name, 'context-graph')

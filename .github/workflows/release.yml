@@ -1,0 +1,75 @@
+# Publishes a GitHub release of the plugin (#14).
+#
+# A release is made automatically when main gets a version (in .claude-plugin/plugin.json) that
+# has no release yet. It also runs when a version tag such as v2.0.0 is pushed, when a release is
+# published on github.com (it then fills in the notes if they are empty), or by hand from the
+# Actions tab. It runs the tests first and uses docs/releases/<tag>.md as the notes.
+name: Release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      needed: ${{ steps.v.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(node -p "require('./.claude-plugin/plugin.json').version")
+          tag="v$version"
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then given="$RELEASE_TAG";
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then given="$GITHUB_REF_NAME";
+          else given="$tag"; fi
+          if [ "$given" != "$tag" ]; then
+            echo "::error::The tag $given does not match the version in .claude-plugin/plugin.json ($version)."
+            exit 1
+          fi
+          needed=true
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "branch" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already released; nothing to do."
+            needed=false
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/releases/$TAG.md"
+          if [ -f "$notes" ]; then args=(--notes-file "$notes"); else args=(--generate-notes); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A release made on github.com without notes gets the notes file.
+            if [ -f "$notes" ] && [ -z "$(gh release view "$TAG" --json body -q .body)" ]; then
+              gh release edit "$TAG" --notes-file "$notes"
+            fi
+          else
+            gh release create "$TAG" --title "context-graph ${TAG#v}" --target "$GITHUB_SHA" "${args[@]}"
+          fi

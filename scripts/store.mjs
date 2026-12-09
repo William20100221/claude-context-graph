@@ -8,7 +8,7 @@
  * ponytail: last writer wins if two Claude sessions share one project; add a lock file if that bites.
  */
 import { existsSync } from 'node:fs'
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -39,11 +39,38 @@ export async function loadConfig(dir) {
 }
 
 export async function loadGraph(dir) {
-  const graph = await readJson(join(dir, 'graph.json'), undefined)
-  return graph?.version === GRAPH_VERSION && typeof graph.nodes === 'object' && Array.isArray(graph.edges) ? graph : emptyGraph()
+  const file = join(dir, 'graph.json')
+  const graph = await readJson(file, undefined)
+  if (graph?.version === GRAPH_VERSION && graph.nodes && typeof graph.nodes === 'object' && Array.isArray(graph.edges)) return graph
+  // A graph.json that exists but can't be used (cut short, edited by hand, from a newer version):
+  // keep a copy before the next save replaces it with a nearly empty graph, so no memory is lost for good.
+  if (existsSync(file)) {
+    const kept = `${file}.broken`
+    if (!existsSync(kept)) await copyFile(file, kept).catch(() => {})
+  }
+  return emptyGraph()
 }
 
-export const saveGraph = (dir, graph) => writeJson(join(dir, 'graph.json'), graph)
+export async function saveGraph(dir, graph) {
+  await keepOutOfGit(dir)
+  await writeJson(join(dir, 'graph.json'), graph)
+}
+
+/**
+ * The memory holds your conversations word for word, so it stays out of git unless you choose
+ * otherwise: a `.gitignore` is written once; delete it (it is not written again) to commit it.
+ */
+async function keepOutOfGit(dir) {
+  const marker = join(dir, 'state', 'gitignore-written')
+  if (existsSync(marker)) return
+  const file = join(dir, '.gitignore')
+  if (!existsSync(file)) {
+    await mkdir(dir, { recursive: true })
+    await writeFile(file, '# context-graph memory holds conversations word for word. Delete this file to commit it.\n*\n', 'utf8')
+  }
+  await mkdir(join(dir, 'state'), { recursive: true })
+  await writeFile(marker, '', 'utf8')
+}
 
 const sessionFile = (dir, session) => join(dir, 'state', `${String(session).replace(/[^\w.-]/g, '_')}.json`)
 export const loadSession = (dir, session) => readJson(sessionFile(dir, session), { indexedTurns: 0, compacted: false })

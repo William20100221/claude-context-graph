@@ -34,8 +34,10 @@ does not fold history the way the dsh version does. It saves tokens in three Cla
 
 Commands: `/context-graph:stats`, `/context-graph:find <words>`, `/context-graph:save`.
 
-Data lives in `.claude/context-graph/` inside your project. Add it to `.gitignore` if you do not
-want it committed.
+Data lives in `.claude/context-graph/` inside your project. It holds your conversations word for
+word, so the folder gets its own `.gitignore` the first time something is saved and git leaves it
+alone. To commit it (for example to share the memory with your team), delete that `.gitignore`; it
+is not written again. If `graph.json` is ever damaged, a copy is kept as `graph.json.broken`.
 
 ## Install
 

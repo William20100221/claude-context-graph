@@ -58,7 +58,9 @@ test('a session is indexed in the background once enough turns wait, with source
   assert.equal(graph.edges.length, 1)
   const msgs = await readMsgs(s.root, 'sess-a')
   assert.match(msgs.t['1'].user, /\[redacted github token\]/)
-  assert.equal(msgs.t['3'], undefined, 'only cited turns are stored')
+  assert.equal(msgs.t['3'].user, 'thanks', 'every indexed turn is kept, cited or not (#6)')
+  assert.equal(Object.keys(msgs.t).length, 4)
+  assert.equal((await readMeta(s.root, 'sess-a')).archive.turns, 4)
 })
 
 test('a later session gets the matching topic with its prompt, once, plus the session list and its own number', async () => {

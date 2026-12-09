@@ -22,8 +22,11 @@ import { clipTokens, estimateTokens } from './core/text.js'
 import { parseTimeRange } from './core/time.js'
 import { formatTopicSource, inGap, loadViews } from './memory.js'
 import { redactSecrets } from './redact.js'
-import { assignCid, locked, readGraph, readMeta, readMsgs, sessionWithCid, updateMeta, writeGraph, writeMeta, writeMsgs } from './store.js'
-import { humanTurns, readTranscript, turnsWithAnswers, turnText } from './transcript.js'
+import { archiveTurns } from './indexer.js'
+import { indexable } from './memory.js'
+import { assignCid, locked, readGraph, readMeta, readMsgs, sessionWithCid, updateMeta, writeGraph, writeMeta } from './store.js'
+import { humanTurns, readTranscript, turnText } from './transcript.js'
+import { answerTurns } from './turns.js'
 
 const ok = (text) => ({ text })
 const fail = (text) => ({ text, isError: true })
@@ -116,7 +119,14 @@ async function recallTurn(root, target, n, mine, askerSid, cfg) {
   if (entries.length > 0 && humanTurns(entries).length >= n) body = turnText(entries, n)
   if (!body) {
     const stored = (await readMsgs(root, target.sid)).t[String(n)]
-    if (stored) body = [`user:\n${stored.user}`, stored.assistant ? `assistant:\n${stored.assistant}` : ''].filter(Boolean).join('\n\n')
+    if (stored) {
+      body = [
+        `user:\n${stored.user}`,
+        stored.assistant ? `assistant:\n${stored.assistant}` : '',
+        stored.files?.length ? `files changed: ${stored.files.join(', ')}` : '',
+        stored.commands?.length ? `commands run:\n${stored.commands.map((c) => `- ${c}`).join('\n')}` : ''
+      ].filter(Boolean).join('\n\n')
+    }
   }
   if (!body) return fail(`No turn ${id}: its transcript is gone and it was not stored.`)
   if (!mine && cfg.redact) body = redactSecrets(body)
@@ -153,8 +163,7 @@ export async function remember(root, askerSid, { chat, summary, topics, nodes, e
   if (!meta || meta.forgotten) return fail('This session has no memory folder (it may have been forgotten).')
   if (!memoryOn(meta)) return fail('Memory is off in this session; nothing was saved. /context-graph:on turns it back on.')
   if (chat && Number.isInteger(meta.cid) && String(chat).replace(/^c/i, '') !== String(meta.cid)) return fail(`Only this session (c${meta.cid}) can be written from here.`)
-  const entries = readTranscript(meta.transcript)
-  const turns = turnsWithAnswers(entries)
+  const turns = await answerTurns(root, sid, meta.transcript)
   const byTurn = new Map(turns.map((t) => [t.turn, t]))
   const valid = []
   const skipped = []
@@ -166,7 +175,6 @@ export async function remember(root, askerSid, { chat, summary, topics, nodes, e
     }
     valid.push({ id: n.id ?? null, label: n.label, gist: n.gist, aliases: n.aliases, kind: n.kind, msgs: [...new Set(cited)].sort((a, b) => a - b) })
   }
-  const clean = (text) => (cfg.redact ? redactSecrets(text) : text)
   const at = new Date().toISOString()
   const result = await locked(root, async () => {
     const m = await readMeta(root, sid)
@@ -174,19 +182,18 @@ export async function remember(root, askerSid, { chat, summary, topics, nodes, e
     const msgs = await readMsgs(root, sid)
     const edgeList = (Array.isArray(edges) ? edges : []).filter((e) => Array.isArray(e) && e.length === 3).map((e) => e.map(String))
     const touched = mergeDelta(graph, { nodes: valid, edges: edgeList }, { now: at, refsOf: (turnsCited) => turnsCited })
-    for (const { id } of touched) {
-      for (const turn of graph.nodes[id].refs ?? []) {
-        const t = byTurn.get(turn)
-        if (t && !msgs.t[String(turn)]) msgs.t[String(turn)] = { at: t.at, user: clean(t.user).slice(0, 12000), assistant: clean(t.assistant).slice(0, 12000) }
-      }
-    }
-    if (cfg.keepSources) await writeMsgs(root, sid, msgs)
+    const highest = Math.max(0, ...valid.flatMap((n) => n.msgs))
+    // In self mode the request covered every turn up to the one asked through.
+    const through = Math.max(m.indexedTurns ?? 0, Math.min(m.askedThrough ?? 0, turns.length), highest)
+    // Every turn this call indexes is kept word for word (#6), and so is any turn a topic cites
+    // that an older version did not keep.
+    const cited = new Set(touched.flatMap(({ id }) => graph.nodes[id].refs ?? []))
+    const keep = [...indexable(m, turns).filter((t) => t.turn <= through), ...[...cited].map((n) => byTurn.get(n)).filter((t) => t && t.turn <= (m.indexedTurns ?? 0) && !msgs.t[String(t.turn)])]
+    await archiveTurns(root, sid, cfg, m, keep)
     await writeGraph(root, sid, graph)
     await assignCid(root, sid, m)
     if (typeof summary === 'string' && summary.trim()) m.summary = summary.replace(/\s+/g, ' ').trim().slice(0, 160)
-    const highest = Math.max(0, ...valid.flatMap((n) => n.msgs))
-    // In self mode the request covered every turn up to the one asked through.
-    m.indexedTurns = Math.max(m.indexedTurns ?? 0, Math.min(m.askedThrough ?? 0, turns.length), highest)
+    m.indexedTurns = through
     m.builtAt = at
     await writeMeta(root, sid, m)
     return { touched, topics: Object.keys(graph.nodes).length, cid: m.cid }

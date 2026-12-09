@@ -55,9 +55,11 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       let topics = 0
       for (const s of sessions) topics += Object.keys((await readGraph(root, s.sid)).nodes).length
       const choice = chooseIndexer(cfg, env, readIndexerState(root, env))
+      const kept = sessions.reduce((n, s) => n + (s.meta.archive?.turns ?? 0), 0)
+      const keptTokens = sessions.reduce((n, s) => n + (s.meta.archive?.tokens ?? 0), 0)
       const lines = [
         `context-graph memory for ${projectDir}`,
-        `${plural(sessions.filter((s) => Number.isInteger(s.meta.cid)).length, 'session')}, ${plural(topics, 'topic')} · stored in ${root}`
+        `${plural(sessions.filter((s) => Number.isInteger(s.meta.cid)).length, 'session')}, ${plural(topics, 'topic')}, ${plural(kept, 'turn')} kept word for word (about ${keptTokens} tokens) · stored in ${root}`
       ]
       if (meta) {
         const turns = await turnsOf(meta)
@@ -166,7 +168,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
           // Its turns so far are never indexed or served again; later turns are remembered as usual.
           const gaps = count > 0 ? [...(m.gaps ?? []), [1, count]] : m.gaps
           for (const k of ['summary', 'title', 'subject', 'type', 'project', 'parts', 'lastError']) delete m[k]
-          Object.assign(m, { gaps, indexedTurns: Math.max(m.indexedTurns ?? 0, count), askedThrough: count, forgottenAt: new Date().toISOString(), ctx: { shown: [], listed: false, toldSelf: false, hinted: [] } })
+          Object.assign(m, { gaps, indexedTurns: Math.max(m.indexedTurns ?? 0, count), askedThrough: count, archive: { turns: 0, tokens: 0, through: count }, forgottenAt: new Date().toISOString(), ctx: { shown: [], listed: false, toldSelf: false, hinted: [] } })
           await writeMeta(root, s, m)
         })
       }

@@ -6,7 +6,11 @@
  *                                (each session's meta.json holds its own number, which is what counts)
  *   sessions/<sid>/meta.json     one session: number, title, summary, dates, progress, privacy flags
  *   sessions/<sid>/topics.json   its topic graph (core/graph.js, version 2; refs are turn numbers)
- *   sessions/<sid>/msgs.json     { v: 1, t: { "<turn>": { at, user, assistant } } }: the turns topics cite, word for word
+ *   sessions/<sid>/turns.jsonl   every indexed turn word for word (masked), one JSON line each, appended as
+ *                                it is indexed: { n, at, user, assistant, files?, commands? }; a later line
+ *                                for the same turn replaces an earlier one (#6)
+ *   sessions/<sid>/msgs.json     the same as one object { v: 1, t: { "<turn>": ... } }, as 1.x wrote it
+ *                                (only the turns topics cited); still read, folded into turns.jsonl on rewrite
  *   state/current.json           the session the hooks saw last (slash commands and the MCP server fall back to it);
  *                                for a shared memory this lives on the machine (config.js stateDir)
  *   .lock-<host>                 held while a write is in progress on that machine
@@ -15,7 +19,7 @@
  * is set aside (never overwritten blind); writes are atomic (temp file, then rename).
  */
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -135,12 +139,44 @@ export async function readGraph(root, sid) {
 
 export const writeGraph = (root, sid, graph) => writeJson(join(sessionDir(root, sid), 'topics.json'), graph)
 
+const archivePath = (root, sid) => join(sessionDir(root, sid), 'turns.jsonl')
+
+/** The session's stored turns: { v: 1, t: { "<turn>": { at, user, assistant, files?, commands? } } }. */
 export async function readMsgs(root, sid) {
   const value = await readJson(join(sessionDir(root, sid), 'msgs.json'), undefined)
-  return value?.v === 1 && value.t && typeof value.t === 'object' ? value : { v: 1, t: {} }
+  const out = value?.v === 1 && value.t && typeof value.t === 'object' ? value : { v: 1, t: {} }
+  let raw = ''
+  try {
+    raw = await readFile(archivePath(root, sid), 'utf8')
+  } catch { /* none yet */ }
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const { n, ...turn } = JSON.parse(line)
+      if (Number.isInteger(n) && typeof turn.user === 'string') out.t[String(n)] = turn
+    } catch { /* a line cut short by a crash */ }
+  }
+  return out
 }
 
-export const writeMsgs = (root, sid, msgs) => writeJson(join(sessionDir(root, sid), 'msgs.json'), msgs)
+/** Store turns word for word: `turns` is { "<turn>": { at, user, assistant, ... } }, appended (call under the lock). */
+export async function addMsgs(root, sid, turns) {
+  const lines = Object.entries(turns).map(([n, t]) => JSON.stringify({ n: Number(n), ...t }))
+  if (lines.length === 0) return
+  await mkdir(sessionDir(root, sid), { recursive: true })
+  await appendFile(archivePath(root, sid), lines.join('\n') + '\n', 'utf8')
+}
+
+/** Replace every stored turn with `msgs` (forget empties it); the 1.x msgs.json is folded in and removed. */
+export async function writeMsgs(root, sid, msgs) {
+  const dir = sessionDir(root, sid)
+  await mkdir(dir, { recursive: true })
+  const lines = Object.entries(msgs?.t ?? {}).map(([n, t]) => JSON.stringify({ n: Number(n), ...t }))
+  const tmp = `${archivePath(root, sid)}.${process.pid}.tmp`
+  await writeFile(tmp, lines.length ? lines.join('\n') + '\n' : '', 'utf8')
+  await rename(tmp, archivePath(root, sid))
+  await rm(join(dir, 'msgs.json'), { force: true })
+}
 
 /**
  * A new session number (call under the lock): the next after every number handed out, whether

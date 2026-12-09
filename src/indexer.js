@@ -23,9 +23,11 @@ import { mergeDelta } from './core/graph.js'
 import { mergeParts } from './core/labels.js'
 import { isShared, stateDir } from './config.js'
 import { localIndex } from './local-indexer.js'
-import { indexable } from './memory.js'
+import { inGap, indexable } from './memory.js'
 import { redactSecrets } from './redact.js'
-import { assignCid, listSessions, locked, readGraph, readJson, readMeta, readMsgs, sessionDir, writeGraph, writeJson, writeMeta, writeMsgs } from './store.js'
+import { memoryOn } from './core/chat.js'
+import { estimateTokens } from './core/text.js'
+import { addMsgs, assignCid, listSessions, locked, readGraph, readJson, readMeta, readMsgs, sessionDir, writeGraph, writeJson, writeMeta } from './store.js'
 import { answerTurns } from './turns.js'
 
 /** Set in the indexer's own `claude -p` so this plugin's hooks there do nothing (no loops). */
@@ -190,6 +192,51 @@ export const MEMORY_RULE = 'Also: skip facts this conversation only repeated fro
 const withMemoryRule = (prompt) => prompt.replace(/\nOutput the JSON object now\.$/, `\n${MEMORY_RULE}\nOutput the JSON object now.`)
 
 const clipStored = (text, max = 12000) => (text.length > max ? `${text.slice(0, max)}\n…[${text.length - max} more chars]` : text)
+const firstLine = (text) => String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean) ?? ''
+
+/** A turn as the archive keeps it (#6): masked, each text capped, with the files it changed and the commands it ran. */
+export function archived(t, clean) {
+  const entry = { at: t.at, user: clipStored(clean(t.user)), assistant: clipStored(clean(t.assistant)) }
+  if (t.files?.length) entry.files = t.files.slice(0, 20).map((f) => clean(f).slice(0, 300))
+  const commands = (t.commands ?? []).map((c) => clean(firstLine(c)).slice(0, 200)).filter(Boolean)
+  if (commands.length) entry.commands = commands.slice(0, 10)
+  return entry
+}
+
+const entryTokens = (e) => estimateTokens(`${e.user}\n${e.assistant}`)
+
+/**
+ * Keep turns word for word (call under the lock), and count them in the meta: every turn that is
+ * indexed is kept, whether or not a topic cites it, so recall works after Claude Code deletes its
+ * transcript (after 30 days by default, or with a cloud container). `keepSources: false` keeps none.
+ */
+export async function archiveTurns(root, sid, cfg, meta, turns) {
+  if (!cfg.keepSources || turns.length === 0) return
+  const clean = masked(cfg)
+  const out = {}
+  let tokens = 0
+  for (const t of turns) {
+    const entry = archived(t, clean)
+    out[String(t.turn)] = entry
+    tokens += entryTokens(entry)
+  }
+  await addMsgs(root, sid, out)
+  meta.archive = { turns: (meta.archive?.turns ?? 0) + turns.length, tokens: (meta.archive?.tokens ?? 0) + tokens, through: Math.max(meta.archive?.through ?? 0, ...turns.map((t) => t.turn)) }
+}
+
+/**
+ * Sessions indexed before the archive kept only the turns their topics cite: store the rest of
+ * what they indexed while the transcript still has it (once; call under the lock).
+ */
+async function backfillArchive(root, sid, cfg, meta, turns) {
+  if (!cfg.keepSources || meta.archive) return
+  const msgs = await readMsgs(root, sid)
+  const stored = Object.values(msgs.t)
+  meta.archive = { turns: stored.length, tokens: stored.reduce((n, e) => n + entryTokens({ user: String(e.user ?? ''), assistant: String(e.assistant ?? '') }), 0), through: 0 }
+  const gaps = [...(meta.gaps ?? []), ...(memoryOn(meta) ? [] : [[meta.offFrom ?? 1, Infinity]])]
+  const missing = turns.filter((t) => t.turn > (meta.inherited ?? 0) && t.turn <= (meta.indexedTurns ?? 0) && !inGap(t.turn, gaps) && !msgs.t[String(t.turn)])
+  await archiveTurns(root, sid, cfg, meta, missing)
+}
 
 /** The subjects other sessions were filed under, so this one reuses their wording. */
 async function workspaceSubjects(root, sid) {
@@ -211,6 +258,14 @@ export async function indexSession({ root, sid, cfg, call, now = () => new Date(
     if (!meta || meta.forgotten) return { skipped: 'no memory for this session' }
     const turns = await answerTurns(root, sid, meta.transcript)
     if (turns.length === 0) return { skipped: meta.transcript ? 'no turns in the transcript yet' : 'transcript not found' }
+    if (cfg.keepSources && !meta.archive) {
+      await locked(root, async () => {
+        const m = await readMeta(root, sid)
+        if (!m || m.archive) return
+        await backfillArchive(root, sid, cfg, m, turns)
+        await writeMeta(root, sid, m)
+      })
+    }
     let pending = indexable(meta, turns)
     if (pending.length === 0) return { skipped: 'nothing new to index' }
     let use = mode ?? (indexerMode(cfg, env, readIndexerState(root, env)) === 'local' ? 'local' : 'haiku')
@@ -285,6 +340,8 @@ async function indexSpan({ root, sid, cfg, call, now, pending, mode, env, fallba
       await locked(root, async () => {
         const meta = await readMeta(root, sid)
         if (!meta) return
+        // Passed over by the model, still kept word for word.
+        await archiveTurns(root, sid, cfg, meta, pending.filter((t) => t.turn <= lastTurn && t.turn > (meta.indexedTurns ?? 0)))
         meta.indexedTurns = Math.max(meta.indexedTurns ?? 0, lastTurn)
         meta.skippedSpans = [...(meta.skippedSpans ?? []), [pending[0].turn, lastTurn]].slice(-20)
         meta.failures = 0
@@ -307,25 +364,15 @@ async function indexSpan({ root, sid, cfg, call, now, pending, mode, env, fallba
 
 /** Merge an indexer's answer under the lock: sources first, then the graph that points at them, then the position. */
 async function commit({ root, sid, cfg, now, pending, lastTurn, parsed, refsOf, partsOf, mode }) {
-  const clean = masked(cfg)
   const at = now()
-  const byTurn = new Map(pending.map((t) => [t.turn, t]))
   return locked(root, async () => {
     // Read again under the lock: a remember call may have written meanwhile.
     const meta = await readMeta(root, sid)
     if (!meta || meta.forgotten) return { skipped: 'memory was forgotten meanwhile' }
     const graph = await readGraph(root, sid)
-    const msgs = await readMsgs(root, sid)
     const touched = parsed.skip ? [] : mergeDelta(graph, { nodes: parsed.nodes, edges: parsed.edges }, { now: at, refsOf })
-    if (cfg.keepSources) {
-      for (const { id } of touched) {
-        for (const turn of graph.nodes[id].refs ?? []) {
-          const t = byTurn.get(turn)
-          if (t && !msgs.t[String(turn)]) msgs.t[String(turn)] = { at: t.at, user: clipStored(clean(t.user)), assistant: clipStored(clean(t.assistant)) }
-        }
-      }
-      await writeMsgs(root, sid, msgs)
-    }
+    // Every turn of the span, cited or not (#6); a turn indexed meanwhile by another run is not kept twice.
+    await archiveTurns(root, sid, cfg, meta, pending.filter((t) => t.turn <= lastTurn && t.turn > (meta.indexedTurns ?? 0)))
     await writeGraph(root, sid, graph)
     await assignCid(root, sid, meta)
     if (parsed.summary) meta.summary = parsed.summary

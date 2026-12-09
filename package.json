@@ -1,11 +1,13 @@
 {
   "name": "claude-context-graph",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Tests for the context-graph Claude Code plugin; the plugin itself is installed through /plugin.",
+  "description": "context-graph: memory of past sessions as a Claude Code plugin (hooks, MCP server, skill, commands, subagent) for Claude Code, Cowork and Claude projects. Install it as a plugin; this file only runs the tests and the benchmark.",
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node test/run.mjs",
+    "test:plugin": "node test/run.mjs test",
+    "bench": "node scripts/bench.mjs"
   },
   "engines": {
     "node": ">=20"

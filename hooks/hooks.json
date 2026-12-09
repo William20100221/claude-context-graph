@@ -1,5 +1,5 @@
 {
-  "description": "context-graph: project map at session start, matching topics per prompt, periodic save request at stop",
+  "description": "context-graph: memory note at session start and after compaction, matching topics per prompt, background indexing every few turns, before compaction and at session end",
   "hooks": {
     "SessionStart": [
       {
@@ -29,6 +29,28 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs\" stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs\" pre-compact",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs\" session-end",
             "timeout": 10
           }
         ]

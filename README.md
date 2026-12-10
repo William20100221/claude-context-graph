@@ -119,14 +119,28 @@ your folder's `.claude/context-graph/`.
 | `/context-graph:stats` | Tokens memory saved and what it cost, for this session and the project |
 | `/context-graph:map` | Every remembered session with its main topics, as text |
 | `/context-graph:find <words>` | Search topics |
-| `/context-graph:save` | Index this session's new turns now |
+| `/context-graph:save` | Index this session's new turns now; in a Claude project, the whole chat or thread you type it in |
 | `/context-graph:promote <id>` | Turn a remembered decision into a standing rule in CLAUDE.md |
 | `/context-graph:off` / `:on` | Stop memory for this session: no notes, no reading other sessions, nothing indexed (also after `:on`) |
 | `/context-graph:private` / `:share` | Hide this session from other sessions, or share it again |
 | `/context-graph:forget [this\|c3\|all]` | Delete stored memory |
 
-The switches (`off`, `on`, `private`, `share`, `forget`) are yours only: Claude cannot run them. In
-a Claude project thread, ask Claude in words ("show me the memory map"); it runs the same reports.
+The switches (`off`, `on`, `private`, `share`, `forget`) are yours only: Claude runs them only when
+you type them. In a Claude project, type the commands as a message, in the project chat or in a
+thread: the plugin hands them to Claude, which runs them there (2.1.0). You can also ask in words
+("show me the memory map").
+
+### Saving a whole Claude project conversation
+
+In a Claude project, the session that runs a command holds only part of the conversation: the
+project chat's session is restarted often, and a thread started for a command holds none of the
+chat it was typed in. So `/context-graph:save` there also has Claude read the whole conversation
+(the project chat, or the thread you typed it in), write its messages to a file and run
+`node scripts/cli.mjs import --conversation project-chat --title "..." --file messages.json`. The
+conversation becomes one session of its own in memory, indexed and kept word for word; saving it
+again later adds only the new messages. The file is a JSON array of
+`{"who": "person" | "claude", "at": "<time>", "text": "..."}` (`read_project_chat`'s own message
+form, `author`/`body`/`created_at`, works too).
 
 Claude also gets:
 

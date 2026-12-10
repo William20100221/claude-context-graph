@@ -213,7 +213,9 @@ claude --plugin-dir .          # try it without installing
 `docs/DESIGN.md` explains the design and the rules every part keeps. `src/core/` is the unchanged
 core of dsh-context-graph v0.18.0 (commit 6fd929c); update it by copying, never by editing in place.
 A release bumps `version` in `.claude-plugin/plugin.json`, `package.json` and `src/mcp.js`
-together: installed copies update only when that string changes.
+together (installed copies update only when that string changes) and adds its notes in
+`docs/releases/v<version>.md`. Merging it into main publishes the GitHub release: the release
+workflow runs the tests, then creates the tag and the release.
 
 ## License
 

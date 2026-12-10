@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.1 (2026-12-10)
+
+- `/context-graph:save` typed in the project chat starts a thread that holds only the command:
+  the plugin now sees that it is the thread's first message and tells Claude to save the project
+  chat, by name and file. Typed later in a thread, it names that thread. Before, Claude saved the
+  empty thread and got "No messages found".
+- A thread file that holds only the command says to save the project chat instead.
+
 ## 2.2.0 (2026-12-10)
 
 The plugin does something useful in normal claude.ai chats, where claude.ai loads only its skill

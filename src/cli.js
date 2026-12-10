@@ -44,15 +44,22 @@ const inProject = (env) => env.CLAUDE_CODE_PROJECTS_SESSION === '1'
  * only part of it (the project chat's session is restarted often; a thread started for a command
  * holds none of the chat it was typed in), but Claude can read all of it and import it.
  */
-export function projectSaveGuide(cli = CLI_PATH, saved = []) {
+export function projectSaveGuide(cli = CLI_PATH, saved = [], where) {
   const already = saved.length > 0
     ? [`Already saved: ${saved.map((x) => `${x.conversation} (c${x.cid}) through ${x.lastAt ?? 'an unknown time'}`).join('; ')}. Messages saved before are skipped, so write only the ones after that time (plus a few before it to be safe).`]
     : []
   const drop = (name) => join(tmpdir(), `${name}${DROP_SUFFIX}`)
+  const thread = /^thread:(.+)$/.exec(where ?? '')?.[1]
+  const pick = where === 'project-chat'
+    ? `1. The person typed the command in the project chat (this thread was started just to run it, so it holds nothing else): save the project chat, not this thread. Read it with read_project_chat, full_bodies true, every page (follow the cursor until has_more is false).`
+    : thread
+      ? `1. The person typed the command in this thread: save this thread. Read it with read_thread (thread_id ${thread}), full_bodies true, oldest_first, every page.`
+      : '1. Pick the conversation the person asked in. In the project chat, or in a thread that was started just to run this command, that is the project chat: read it with read_project_chat. Otherwise it is this thread: read it with read_thread. Use full_bodies true and oldest_first order where offered, and read every page.'
+  const target = where === 'project-chat' ? `to ${drop('project-chat')}` : thread ? `to ${drop(`thread-${thread}`)}` : `to ${drop('project-chat')} for the project chat, or ${drop('thread-<the thread id>')} for a thread,`
   return [
     'In a Claude project this session holds only part of the conversation, so also save the whole conversation now. No command is needed:',
-    '1. Pick the conversation the person asked in. In the project chat, or in a thread that was started just to run this command, that is the project chat: read it with read_project_chat. Otherwise it is this thread: read it with read_thread. Use full_bodies true and oldest_first order where offered, and read every page.',
-    `2. With the Write tool, write its messages, oldest first, to ${drop('project-chat')} for the project chat, or ${drop('thread-<the thread id>')} for a thread, as {"title": "<what the conversation is about, a few words>", "messages": [{"who": "person" or "claude", "at": "<the message time>", "id": "<the message id>", "text": "<the words>"}]}. Copy the person\'s messages and Claude\'s replies word for word; leave out status cards, checklists and system notices. For a long conversation, write it in parts, oldest first, one file at a time: each part adds to the same conversation and skips messages it already has.`,
+    pick,
+    `2. With the Write tool, write its messages, oldest first, ${target} as {"title": "<what the conversation is about, a few words>", "messages": [{"who": "person" or "claude", "at": "<the message time>", "id": "<the message id>", "text": "<the words>"}]}. Copy the person\'s messages and Claude\'s replies word for word; leave out status cards, checklists and system notices. For a long conversation, write it in parts, oldest first, one file at a time: each part adds to the same conversation and skips messages it already has.`,
     `3. The plugin saves each file as soon as it is written and tells you the result. Only if it says nothing, run: node "${cli}" import --file <the file>`,
     '4. Tell the person both results in one line each.',
     ...already
@@ -110,6 +117,7 @@ export async function importFile({ root, cfg, env = process.env, cwd = process.c
   const conversation = key || head.conversation || conversationOfFile(file)
   if (!conversation) return { ok: false, text: 'Name the conversation: --conversation project-chat, or thread:<id>.' }
   const messages = parseConversation(raw)
+  if (messages.length === 0 && /^thread:/.test(conversation) && /context-graph:/.test(raw)) return { ok: false, text: `Nothing to save in ${conversation}: it holds only the /context-graph command. When save is a thread's first message, it was typed in the project chat: save the project chat instead (read_project_chat, written to ${join(tmpdir(), `project-chat${DROP_SUFFIX}`)}).` }
   if (messages.length === 0) return { ok: false, text: `No messages found in ${file}. Expected {"title": "...", "messages": [{"who": "person" or "claude", "at": "<time>", "text": "<the words>"}]}.` }
   const name = title || head.title
   const isid = importSid(conversation)
@@ -148,6 +156,8 @@ export async function importFile({ root, cfg, env = process.env, cwd = process.c
 export async function runCli(argv, { env = process.env, cwd = process.cwd(), call } = {}) {
   const args = [...argv]
   const explicit = argValue(args, '--session')
+  // Where the person typed save in a Claude project (hooks.js): project-chat, or thread:<id>.
+  const where = argValue(args, '--where')
   const [command = 'status', ...rest] = args
   const projectDir = env.CLAUDE_PROJECT_DIR || cwd
   const cfg = loadConfig(projectDir, env)
@@ -233,7 +243,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
         const last = readTranscript(conversationPath(root, s)).at(-1)
         saved.push({ conversation: m.imported.conversation, cid: m.cid, lastAt: last?.timestamp })
       }
-      return `${result}\n\n${projectSaveGuide(CLI_PATH, saved)}`
+      return `${result}\n\n${projectSaveGuide(CLI_PATH, saved, where)}`
     }
     case 'import': {
       const file = argValue(rest, '--file')

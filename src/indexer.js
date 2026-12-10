@@ -30,6 +30,7 @@ import { memoryOn } from './core/chat.js'
 import { estimateTokens } from './core/text.js'
 import { addMsgs, assignCid, listSessions, locked, readGraph, readJson, readMeta, readMsgs, sessionDir, writeGraph, writeJson, writeMeta } from './store.js'
 import { answerTurns } from './turns.js'
+import { transcriptOf } from './imported.js'
 
 /** Set in the indexer's own `claude -p` so this plugin's hooks there do nothing (no loops). */
 export const CHILD_ENV = 'CONTEXT_GRAPH_CHILD'
@@ -257,8 +258,9 @@ export async function indexSession({ root, sid, cfg, call, now = () => new Date(
   return withIndexLock(root, sid, cfg, async () => {
     const meta = await readMeta(root, sid)
     if (!meta || meta.forgotten) return { skipped: 'no memory for this session' }
-    const turns = await answerTurns(root, sid, meta.transcript, entries)
-    if (turns.length === 0) return { skipped: meta.transcript ? 'no turns in the transcript yet' : 'transcript not found' }
+    const transcript = transcriptOf(root, sid, meta)
+    const turns = await answerTurns(root, sid, transcript, entries)
+    if (turns.length === 0) return { skipped: transcript ? 'no turns in the transcript yet' : 'transcript not found' }
     if (cfg.keepSources && !meta.archive) {
       await locked(root, async () => {
         const m = await readMeta(root, sid)

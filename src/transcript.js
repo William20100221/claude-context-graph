@@ -57,6 +57,24 @@ export function promptText(raw) {
   return keep.map((b) => b.text).join('\n\n')
 }
 
+/**
+ * A context-graph command the person typed in a Claude project ("/context-graph:save"). It reaches
+ * the session inside the thread's wrapper, so Claude Code does not run it as a command: returns
+ * { command, args } so the hook can tell Claude to run it, or undefined.
+ */
+export function wrappedCommand(raw) {
+  const text = String(raw ?? '').replace(REMINDERS, '').trim()
+  const open = WRAPPER_OPEN.exec(text)
+  if (!open || !WRAPPERS.has(open[1].toLowerCase())) return undefined
+  for (const m of text.matchAll(BODY)) {
+    const person = (m[1] === 'message' && /\btrigger\s*=\s*["']true["']/.test(m[2]) && !/\bfrom\s*=\s*["'](?:system|agent|bot)["']/.test(m[2])) || m[1] === 'cited'
+    if (!person) continue
+    const hit = /^\/context-graph:([a-z]+)(?:[ \t]+([^\n]*))?$/i.exec(unescapeXml(m[3]).trim())
+    if (hit) return { command: hit[1].toLowerCase(), args: (hit[2] ?? '').trim() }
+  }
+  return undefined
+}
+
 /** Slash commands typed as a prompt ("/context-graph:status", "/clear"): plumbing, never a turn. */
 const SLASH = /^\/[a-z][\w-]*(?::[\w-]+)?(?:\s|$)/i
 

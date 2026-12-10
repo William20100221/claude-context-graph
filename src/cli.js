@@ -8,13 +8,17 @@
  *   view [--out <file>] [--no-open]   the memory map as an HTML page, opened in the browser (#7)
  *   find <words>        topics matching the words
  *   recall <id>         what the recall tool returns for an id
- *   save                index this session now (or, in self mode, ask Claude to)
+ *   save                index this session now (or, in self mode, ask Claude to); in a Claude
+ *                       project, also say how to save the whole conversation (import)
+ *   import --conversation <name> --file <path> [--title <t>]
+ *                       save a conversation Claude read itself (a Claude project's chat or thread)
  *   off | on            stop or resume memory for this session
  *   private | share     hide this session from other sessions, or share it again
  *   forget [this|cN|all]  delete stored memory
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { memoryOn, sharedOn } from './core/chat.js'
 import { emptyGraph } from './core/graph.js'
@@ -24,8 +28,34 @@ import { currentSid, sidOfChat } from './current.js'
 import { chooseIndexer, findClaude, indexLogPath, indexSession, readIndexerState } from './indexer.js'
 import { indexable, loadViews } from './memory.js'
 import { selfIndexRequest } from './hooks.js'
-import { listSessions, locked, readGraph, readMeta, sessionDir, writeGraph, writeMeta, writeMsgs } from './store.js'
+import { assignCid, listSessions, locked, readGraph, readMeta, sessionDir, writeGraph, writeMeta, writeMsgs } from './store.js'
 import { promptTurns } from './turns.js'
+import { addToConversation, conversationPath, importSid, parseConversation, transcriptOf } from './imported.js'
+import { readTranscript, titleOf } from './transcript.js'
+
+/** This script, for commands Claude is told to run. */
+export const CLI_PATH = fileURLToPath(new URL('../scripts/cli.mjs', import.meta.url))
+
+const inProject = (env) => env.CLAUDE_CODE_PROJECTS_SESSION === '1'
+
+/**
+ * How to save a whole Claude project conversation: the session that runs a command there holds
+ * only part of it (the project chat's session is restarted often; a thread started for a command
+ * holds none of the chat it was typed in), but Claude can read all of it and import it.
+ */
+export function projectSaveGuide(cli = CLI_PATH, saved = []) {
+  const already = saved.length > 0
+    ? [`Already saved: ${saved.map((x) => `${x.conversation} (c${x.cid}) through ${x.lastAt ?? 'an unknown time'}`).join('; ')}. Messages saved before are skipped, so write only the ones after that time (plus a few before it to be safe).`]
+    : []
+  return [
+    'In a Claude project this session holds only part of the conversation, so also save the whole conversation now:',
+    '1. Pick the conversation the person asked in. In the project chat, or in a thread that was started just to run this command, that is the project chat: read it with read_project_chat. Otherwise it is this thread: read it with read_thread. Use full_bodies true and oldest_first order where offered, and read every page.',
+    '2. Write its messages, oldest first, to a file outside the project files (for example /tmp/conversation.json) as a JSON array of {"who": "person" or "claude", "at": "<the message time>", "id": "<the message id>", "text": "<the words>"}. Copy the person\'s messages and Claude\'s replies word for word; leave out status cards, checklists and system notices. For a long conversation, write and import it in parts, oldest first: each import adds to the same conversation and skips messages it already has.',
+    `3. Run: node "${cli}" import --conversation <project-chat, or thread:<the thread id>> --title "<what the conversation is about, a few words>" --file <the file>`,
+    '4. Tell the person both results in one line each.',
+    ...already
+  ].join('\n')
+}
 
 function argValue(args, name) {
   const i = args.indexOf(name)
@@ -36,6 +66,30 @@ function argValue(args, name) {
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+/** Index a session's pending turns now, or (self mode) ask Claude to save them. */
+async function saveSession({ root, sid, meta, cfg, env, call, name, turnsOf }) {
+  if (!meta) return 'Nothing to save yet: this session has not been recorded (send a message first).'
+  if (!memoryOn(meta)) return 'Memory is off in this session; /context-graph:on turns it back on.'
+  const { mode } = chooseIndexer(cfg, env, readIndexerState(root, env))
+  const turns = await turnsOf(meta)
+  const pending = indexable(meta, turns)
+  if (pending.length === 0) return `Nothing new to save: all ${plural(turns.length, 'turn')} of ${name} are indexed.`
+  if (mode === 'self' || mode === 'off') {
+    const marked = await locked(root, async () => {
+      const m = await readMeta(root, sid)
+      await assignCid(root, sid, m)
+      m.askedThrough = pending.at(-1).turn
+      await writeMeta(root, sid, m)
+      return m
+    })
+    return selfIndexRequest(marked, await readGraph(root, sid), pending)
+  }
+  const result = await indexSession({ root, sid, cfg, all: true, env, ...(call ? { call } : {}) })
+  if (result.error) return `Indexing failed: ${result.error}`
+  if (result.skipped) return `Nothing indexed: ${result.skipped}.`
+  return `Indexed turns t${result.indexed[0]}-t${result.indexed[1]} of ${name}${result.mode === 'local' ? ' (without a model)' : ''}: ${plural(result.created, 'new topic')}, ${plural(result.topics, 'topic')} in this session.`
+}
 
 export async function runCli(argv, { env = process.env, cwd = process.cwd(), call } = {}) {
   const args = [...argv]
@@ -48,7 +102,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
   const given = explicit && !/^\$|^\s*$/.test(explicit) ? explicit : undefined
   const sid = given ?? (await currentSid(root, { env }))
   const meta = sid ? await readMeta(root, sid) : undefined
-  const turnsOf = (m) => promptTurns(root, sid, m?.transcript)
+  const turnsOf = (m) => promptTurns(root, sid, transcriptOf(root, sid, m))
   const name = meta?.cid ? `c${meta.cid}` : 'this session'
 
   switch (command) {
@@ -117,27 +171,49 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       return (await recall(root, sid, { id: rest.join(' '), depth: 1 }, cfg)).text
     }
     case 'save': {
-      if (!meta) return 'Nothing to save yet: this session has not been recorded (send a message first).'
-      if (!memoryOn(meta)) return 'Memory is off in this session; /context-graph:on turns it back on.'
-      const { mode } = chooseIndexer(cfg, env, readIndexerState(root, env))
-      const turns = await turnsOf(meta)
-      const pending = indexable(meta, turns)
-      if (pending.length === 0) return `Nothing new to save: all ${plural(turns.length, 'turn')} of ${name} are indexed.`
-      if (mode === 'self' || mode === 'off') {
-        const marked = await locked(root, async () => {
-          const m = await readMeta(root, sid)
-          const { assignCid } = await import('./store.js')
-          await assignCid(root, sid, m)
-          m.askedThrough = pending.at(-1).turn
-          await writeMeta(root, sid, m)
-          return m
-        })
-        return selfIndexRequest(marked, await readGraph(root, sid), pending)
+      const result = await saveSession({ root, sid, meta, cfg, env, call, name, turnsOf })
+      if (!inProject(env) || meta?.imported) return result
+      const saved = []
+      for (const { sid: s, meta: m } of await listSessions(root)) {
+        if (!m.imported || m.forgotten) continue
+        const last = readTranscript(conversationPath(root, s)).at(-1)
+        saved.push({ conversation: m.imported.conversation, cid: m.cid, lastAt: last?.timestamp })
       }
-      const result = await indexSession({ root, sid, cfg, all: true, env, ...(call ? { call } : {}) })
-      if (result.error) return `Indexing failed: ${result.error}`
-      if (result.skipped) return `Nothing indexed: ${result.skipped}.`
-      return `Indexed turns t${result.indexed[0]}-t${result.indexed[1]} of ${name}${result.mode === 'local' ? ' (without a model)' : ''}: ${plural(result.created, 'new topic')}, ${plural(result.topics, 'topic')} in this session.`
+      return `${result}\n\n${projectSaveGuide(CLI_PATH, saved)}`
+    }
+    case 'import': {
+      const file = argValue(rest, '--file')
+      const key = (argValue(rest, '--conversation') ?? argValue(rest, '--key'))?.trim()
+      const title = argValue(rest, '--title')?.trim()
+      if (!file || !key) return 'Usage: import --conversation <name, e.g. project-chat or thread:<id>> --file <messages.json> [--title <title>]'
+      let raw
+      try {
+        raw = readFileSync(resolve(cwd, file), 'utf8')
+      } catch (error) {
+        return `Cannot read ${file}: ${error?.code ?? error?.message ?? error}`
+      }
+      const messages = parseConversation(raw)
+      if (messages.length === 0) return `No messages found in ${file}. Expected a JSON array of {"who": "person" or "claude", "at": "<time>", "text": "<the words>"}.`
+      const isid = importSid(key)
+      const added = await addToConversation(root, isid, messages)
+      const turns = await promptTurns(root, isid, conversationPath(root, isid))
+      const now = new Date().toISOString()
+      const m = await locked(root, async () => {
+        const cur = (await readMeta(root, isid)) ?? { sid: isid, startedAt: messages.find((x) => x.at)?.at ?? now }
+        cur.imported = { conversation: key, at: now }
+        cur.lastActiveAt = now
+        cur.turnCount = turns.length
+        if (title) cur.title = title
+        else cur.title ??= titleOf(turns)
+        if (inProject(env)) cur.cwd ??= cwd
+        await assignCid(root, isid, cur)
+        await writeMeta(root, isid, cur)
+        return cur
+      })
+      const what = `"${m.title}" (c${m.cid}): ${plural(added, 'new message')}, ${plural(turns.length, 'turn')} in all`
+      if (!memoryOn(m)) return `Saved ${what}. Memory is off for it, so it was not indexed.`
+      const saved = await saveSession({ root, sid: isid, meta: m, cfg, env, call, name: `c${m.cid}`, turnsOf: () => turns })
+      return `Saved ${what}. ${saved}`
     }
     case 'off':
     case 'on':
@@ -181,7 +257,7 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
         await locked(root, async () => {
           const m = await readMeta(root, s)
           if (!m) return
-          const count = (await promptTurns(root, s, m.transcript)).length || (m.turnCount ?? 0)
+          const count = (await promptTurns(root, s, transcriptOf(root, s, m))).length || (m.turnCount ?? 0)
           removed += Object.keys((await readGraph(root, s)).nodes).length
           await writeMsgs(root, s, { v: 1, t: {} })
           await writeGraph(root, s, emptyGraph())
@@ -197,6 +273,6 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
     case 'where':
       return sid ? sessionDir(root, sid) : root
     default:
-      return `Unknown command "${command}". Commands: status, stats, map, view, find, recall, save, off, on, private, share, forget.`
+      return `Unknown command "${command}". Commands: status, stats, map, view, find, recall, save, import, off, on, private, share, forget.`
   }
 }

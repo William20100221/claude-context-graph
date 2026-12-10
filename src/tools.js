@@ -28,6 +28,7 @@ import { indexable } from './memory.js'
 import { assignCid, locked, readGraph, readMeta, readMsgs, sessionWithCid, updateMeta, writeGraph, writeMeta } from './store.js'
 import { humanTurns, readTranscript, turnText } from './transcript.js'
 import { answerTurns } from './turns.js'
+import { transcriptOf } from './imported.js'
 
 const ok = (text) => ({ text })
 const fail = (text) => ({ text, isError: true })
@@ -123,7 +124,7 @@ async function recallTurn(root, target, n, mine, askerSid, cfg) {
     if (inGap(n, meta.gaps) || (!memoryOn(meta) && n >= (meta.offFrom ?? 1))) return fail(`${id} was typed while memory was off; it is not shared.`)
   }
   let body
-  const entries = readTranscript(meta.transcript)
+  const entries = readTranscript(transcriptOf(root, target.sid, meta))
   if (entries.length > 0 && humanTurns(entries).length >= n) body = turnText(entries, n)
   if (!body) {
     const stored = (await readMsgs(root, target.sid)).t[String(n)]
@@ -165,13 +166,15 @@ export async function search(root, askerSid, { query, limit = 10 } = {}) {
  */
 export async function remember(root, askerSid, { chat, summary, topics, nodes, edges = [] } = {}, cfg) {
   const list = Array.isArray(topics) ? topics : Array.isArray(nodes) ? nodes : []
-  const sid = askerSid
+  // An imported conversation (cli import) is saved by the session that imported it, by its number.
+  const other = chat ? await sessionWithCid(root, Number(String(chat).replace(/^c/i, ''))) : undefined
+  const sid = other?.meta?.imported ? other.sid : askerSid
   if (!sid) return fail('No session recorded yet: the context-graph hooks record it on the first message.')
   const meta = await readMeta(root, sid)
   if (!meta || meta.forgotten) return fail('This session has no memory folder (it may have been forgotten).')
   if (!memoryOn(meta)) return fail('Memory is off in this session; nothing was saved. /context-graph:on turns it back on.')
   if (chat && Number.isInteger(meta.cid) && String(chat).replace(/^c/i, '') !== String(meta.cid)) return fail(`Only this session (c${meta.cid}) can be written from here.`)
-  const turns = await answerTurns(root, sid, meta.transcript)
+  const turns = await answerTurns(root, sid, transcriptOf(root, sid, meta))
   const byTurn = new Map(turns.map((t) => [t.turn, t]))
   const valid = []
   const skipped = []

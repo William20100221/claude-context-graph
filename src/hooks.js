@@ -15,6 +15,8 @@
  * The prompt and Stop hooks also keep the session's journal (turns.js): the prompt as typed, and
  * Claude's final answer, which the transcript often does not hold yet when Stop runs (#10).
  */
+import { join } from 'node:path'
+
 import { memoryOn } from './core/chat.js'
 import { surfaceNodes } from './core/graph.js'
 import { estimateTokens, sliceChars } from './core/text.js'
@@ -24,7 +26,7 @@ import { CHILD_ENV, chooseIndexer, indexSession, readIndexerState, spawnIndexer 
 import { blockFor, inGap, indexable, loadViews, sameLine, startNote } from './memory.js'
 import { addToContext, charge, credit, endTurn, usedTopics } from './savings.js'
 import { assignCid, ensureProject, listSessions, locked, readGraph, readMeta, sessionWithCid, settleCid, updateMeta, writeMeta } from './store.js'
-import { firstKey, promptTurnText, readTranscript, titleOf, turnsWithAnswers } from './transcript.js'
+import { firstKey, promptTurnText, readTranscript, titleOf, turnsWithAnswers, wrappedCommand } from './transcript.js'
 import { noteAnswer, noteNonTurn, notePrompt, promptTurns } from './turns.js'
 import { refreshView } from './view.js'
 
@@ -185,6 +187,27 @@ async function account(root, sid, input, entries) {
   })
 }
 
+const RUNNABLE = new Set(['status', 'stats', 'map', 'view', 'find', 'save', 'off', 'on', 'private', 'share', 'forget'])
+
+const shellQuote = (text) => `'${String(text).replace(/'/g, `'\\''`)}'`
+
+/**
+ * A /context-graph:<command> the person typed in a Claude project arrives inside the thread's
+ * wrapper, where Claude Code does not run it: tell Claude to run it itself.
+ */
+export function commandNote(rawPrompt, sid, pluginRoot) {
+  const typed = wrappedCommand(rawPrompt)
+  if (!typed || !pluginRoot) return undefined
+  const cli = join(pluginRoot, 'scripts', 'cli.mjs')
+  if (!RUNNABLE.has(typed.command)) return `[context-graph] The person typed /context-graph:${typed.command}, which is not a context-graph command here. Commands: ${[...RUNNABLE].join(', ')}.`
+  const args = typed.args ? ` ${typed.args.split(/\s+/).map(shellQuote).join(' ')}` : ''
+  const run = `node "${cli}" ${typed.command} --session ${sid}${args}`
+  const lines = [`[context-graph] The person typed /context-graph:${typed.command}. In a Claude project it arrives as a message, so it did not run as a command: run it yourself now with Bash:`, run]
+  if (typed.command === 'forget') lines.push('It deletes stored memory: before running it, confirm with the person what to forget, unless their message already says so plainly.')
+  lines.push('Then do what its output asks, if anything, and tell the person the result in one line. Do not say that this thread cannot run the command.')
+  return lines.join('\n')
+}
+
 /**
  * @param event 'session-start' | 'prompt' | 'stop' | 'pre-compact' | 'session-end'
  * @param input the hook's stdin JSON
@@ -232,6 +255,11 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
   }
 
   if (event === 'prompt') {
+    const typed = commandNote(input.prompt, sid, pluginRoot)
+    if (typed) {
+      await noteNonTurn(root, sid).catch(() => {})
+      return context('UserPromptSubmit', typed)
+    }
     // Only the person's own words count: not a thread's wrapper, a slash command or plumbing (#11).
     const prompt = promptTurnText(input.prompt)
     let meta = await observe(root, sid, input, undefined)

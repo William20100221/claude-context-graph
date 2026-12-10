@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.1.0 (2026-12-10)
+
+Saving works in Claude projects.
+
+- `/context-graph:save` (and the other commands) typed in a Claude project now run: the message
+  reaches the thread inside the project's markup, where Claude Code does not run it as a command,
+  so the prompt hook hands it to Claude with the exact command to run. Before, the thread said it
+  could not run it and nothing was saved.
+- In a Claude project, save also saves the whole conversation, not only the turns the current
+  session holds (the project chat's session is restarted often, so a save there found one turn):
+  Claude reads the chat or thread and passes it to the new `import` command, which keeps it as a
+  session of its own, indexes it and adds only new messages on later saves.
+- `remember` can save topics for an imported conversation by its number (self indexing mode).
+
 ## 2.0.0 (2026-12-09)
 
 The Claude-native rebuild moves into this repository (it was context-graph-claude 1.0.0) and

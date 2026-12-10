@@ -43,7 +43,7 @@ test('a /context-graph command typed in a project thread is handed to Claude to 
   const out = await runHook('prompt', { session_id: 'thread-1', prompt: wake('/context-graph:save'), cwd: p.dir }, { env: p.env, pluginRoot: '/plugin' })
   const note = out.hookSpecificOutput.additionalContext
   assert.match(note, /typed \/context-graph:save/)
-  assert.match(note, /node "\/plugin\/scripts\/cli\.mjs" save --session thread-1/)
+  assert.match(note, /node "[\\/]plugin[\\/]scripts[\\/]cli\.mjs" save --session thread-1/)
   // Not a turn of the thread.
   assert.equal((await readMeta(p.root, 'thread-1'))?.turnCount ?? 0, 0)
   // Only the person's own message counts, not a relay's or the system's.

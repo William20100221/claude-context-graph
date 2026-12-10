@@ -127,7 +127,7 @@ your folder's `.claude/context-graph/`.
 
 The switches (`off`, `on`, `private`, `share`, `forget`) are yours only: Claude runs them only when
 you type them. In a Claude project, type the commands as a message, in the project chat or in a
-thread: the plugin hands them to Claude, which runs them there (2.1.0). You can also ask in words
+thread: the plugin's hook runs them and gives Claude the result (2.1.1). You can also ask in words
 ("show me the memory map").
 
 ### Saving a whole Claude project conversation
@@ -135,12 +135,14 @@ thread: the plugin hands them to Claude, which runs them there (2.1.0). You can 
 In a Claude project, the session that runs a command holds only part of the conversation: the
 project chat's session is restarted often, and a thread started for a command holds none of the
 chat it was typed in. So `/context-graph:save` there also has Claude read the whole conversation
-(the project chat, or the thread you typed it in), write its messages to a file and run
-`node scripts/cli.mjs import --conversation project-chat --title "..." --file messages.json`. The
-conversation becomes one session of its own in memory, indexed and kept word for word; saving it
-again later adds only the new messages. The file is a JSON array of
-`{"who": "person" | "claude", "at": "<time>", "text": "..."}` (`read_project_chat`'s own message
-form, `author`/`body`/`created_at`, works too).
+(the project chat, or the thread you typed it in) and write it with the Write tool to
+`/tmp/project-chat.context-graph.json` (or `/tmp/thread-<id>.context-graph.json`). A PostToolUse
+hook saves the file the moment it is written, with no shell step, and tells Claude the result.
+The conversation becomes one session of its own in memory, indexed and kept word for word; saving
+it again later adds only the new messages. The file holds
+`{"title": "...", "messages": [{"who": "person" | "claude", "at": "<time>", "text": "..."}]}`
+(`read_project_chat`'s own message form, `author`/`body`/`created_at`, works too);
+`node scripts/cli.mjs import --file <file>` saves one by hand.
 
 Claude also gets:
 

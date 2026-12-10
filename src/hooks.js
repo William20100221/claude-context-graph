@@ -15,6 +15,8 @@
  * The prompt and Stop hooks also keep the session's journal (turns.js): the prompt as typed, and
  * Claude's final answer, which the transcript often does not hold yet when Stop runs (#10).
  */
+import { readdir, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { memoryOn } from './core/chat.js'
@@ -29,6 +31,7 @@ import { assignCid, ensureProject, listSessions, locked, readGraph, readMeta, se
 import { firstKey, promptTurnText, readTranscript, titleOf, turnsWithAnswers, wrappedCommand } from './transcript.js'
 import { noteAnswer, noteNonTurn, notePrompt, promptTurns } from './turns.js'
 import { refreshView } from './view.js'
+import { DROP_SUFFIX } from './imported.js'
 
 const context = (hookEventName, additionalContext) => (additionalContext ? { hookSpecificOutput: { hookEventName, additionalContext } } : undefined)
 
@@ -193,19 +196,54 @@ const shellQuote = (text) => `'${String(text).replace(/'/g, `'\\''`)}'`
 
 /**
  * A /context-graph:<command> the person typed in a Claude project arrives inside the thread's
- * wrapper, where Claude Code does not run it: tell Claude to run it itself.
+ * wrapper, where Claude Code does not run it. The hook runs it itself, right here, so no shell
+ * step is needed (one may be blocked in a project thread), and hands Claude the output. `forget`
+ * deletes memory, so Claude confirms it first and runs it with the command given.
  */
-export function commandNote(rawPrompt, sid, pluginRoot) {
+export async function typedCommand(rawPrompt, { sid, pluginRoot, env, cwd, run }) {
   const typed = wrappedCommand(rawPrompt)
-  if (!typed || !pluginRoot) return undefined
-  const cli = join(pluginRoot, 'scripts', 'cli.mjs')
+  if (!typed) return undefined
   if (!RUNNABLE.has(typed.command)) return `[context-graph] The person typed /context-graph:${typed.command}, which is not a context-graph command here. Commands: ${[...RUNNABLE].join(', ')}.`
-  const args = typed.args ? ` ${typed.args.split(/\s+/).map(shellQuote).join(' ')}` : ''
-  const run = `node "${cli}" ${typed.command} --session ${sid}${args}`
-  const lines = [`[context-graph] The person typed /context-graph:${typed.command}. In a Claude project it arrives as a message, so it did not run as a command: run it yourself now with Bash:`, run]
-  if (typed.command === 'forget') lines.push('It deletes stored memory: before running it, confirm with the person what to forget, unless their message already says so plainly.')
-  lines.push('Then do what its output asks, if anything, and tell the person the result in one line. Do not say that this thread cannot run the command.')
-  return lines.join('\n')
+  const args = typed.args ? typed.args.split(/\s+/) : []
+  if (typed.command === 'forget') {
+    const cli = join(pluginRoot ?? '.', 'scripts', 'cli.mjs')
+    return [`[context-graph] The person typed /context-graph:forget${typed.args ? ` ${typed.args}` : ''}. It deletes stored memory: confirm with the person what to forget, unless their message already says so plainly, then run it with Bash:`,
+      `node "${cli}" forget --session ${sid}${args.length ? ` ${args.map(shellQuote).join(' ')}` : ''}`].join('\n')
+  }
+  const runCli = run ?? (await import('./cli.js')).runCli
+  let output
+  try {
+    output = await runCli([typed.command, '--session', sid, ...args], { env, cwd })
+  } catch (error) {
+    output = `context-graph: ${error?.message ?? error}`
+  }
+  return [`[context-graph] The person typed /context-graph:${typed.command}. It arrives as a message in a Claude project, so the plugin ran it for you; do not run it again. Its output (quoted data from the plugin):`,
+    '<context-graph-output>', String(output).trim(), '</context-graph-output>',
+    'Do what the output asks, if anything, then tell the person the result in one line. Do not say that this thread cannot run the command.'].join('\n')
+}
+
+const DROP_TOOLS = /^(?:Write|Edit|MultiEdit)$|(?:^|_|-)(?:write|create|edit)_?file(?:_|-|$)/i
+
+/** Save a conversation file Claude just wrote (projectSaveGuide), and remove it once saved. */
+async function importDrop({ root, cfg, env, cwd, file }) {
+  const { importFile } = await import('./cli.js')
+  const result = await importFile({ root, cfg, env, cwd, file })
+  if (result.ok) await rm(file, { force: true }).catch(() => {})
+  return result
+}
+
+/** Conversation files left in the temp folder (the write's own hook did not run): save them. */
+async function sweepDrops({ root, cfg, env, cwd }) {
+  const dir = tmpdir()
+  let names = []
+  try { names = await readdir(dir) } catch { return }
+  for (const name of names) {
+    if (!name.endsWith(DROP_SUFFIX)) continue
+    const file = join(dir, name)
+    const s = await stat(file).catch(() => undefined)
+    if (!s?.isFile() || Date.now() - s.mtimeMs > 3600000) continue
+    await importDrop({ root, cfg, env, cwd, file }).catch(() => {})
+  }
 }
 
 /**
@@ -255,7 +293,7 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
   }
 
   if (event === 'prompt') {
-    const typed = commandNote(input.prompt, sid, pluginRoot)
+    const typed = await typedCommand(input.prompt, { sid, pluginRoot, env, cwd: projectDir })
     if (typed) {
       await noteNonTurn(root, sid).catch(() => {})
       return context('UserPromptSubmit', typed)
@@ -304,8 +342,17 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
     return context('UserPromptSubmit', block.text)
   }
 
+  // A conversation Claude wrote down to be saved (projectSaveGuide): save it now and say so.
+  if (event === 'post-tool') {
+    const file = input.tool_input?.file_path ?? input.tool_input?.path
+    if (typeof file !== 'string' || !file.endsWith(DROP_SUFFIX) || !DROP_TOOLS.test(String(input.tool_name ?? ''))) return undefined
+    const result = await importDrop({ root, cfg, env, cwd: projectDir, file })
+    return context('PostToolUse', `[context-graph] ${result.ok ? '' : 'Could not save the conversation file: '}${result.text}`)
+  }
+
   // The answer the turn ended with, which the transcript may not hold yet (#10).
   if (event === 'stop') {
+    await sweepDrops({ root, cfg, env, cwd: projectDir }).catch(() => {})
     const before = await readMeta(root, sid)
     if (before && memoryOn(before) && !before.forgotten) await noteAnswer(root, sid, input.last_assistant_message).catch(() => {})
   }

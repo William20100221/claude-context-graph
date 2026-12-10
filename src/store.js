@@ -91,7 +91,10 @@ export async function locked(root, fn, { staleMs = 30000, waitMs = 10000 } = {})
       await mkdir(lock)
       break
     } catch (error) {
-      if (error?.code !== 'EEXIST') throw error
+      // On Windows a lock another process is just removing cannot be made again for a moment
+      // (EPERM, sometimes EACCES): it is busy, the same as one that exists.
+      const busy = error?.code === 'EEXIST' || (process.platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EACCES'))
+      if (!busy) throw error
       const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => 0)
       if (age > staleMs) {
         await rm(lock, { recursive: true, force: true }).catch(() => {})

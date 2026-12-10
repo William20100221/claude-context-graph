@@ -8,4 +8,4 @@ allowed-tools: Bash(node:*)
 
 Tell the user the result above in one sentence.
 
-If the line above is still a `node` command rather than its output, this is not Claude Code or Cowork: say that this command works there, and stop.
+If the line above is still a `node` command rather than its output, this is a normal claude.ai chat, where the plugin has no hooks or tools and stores nothing. Say in one sentence that a chat saved with `/context-graph:save` is shared by uploading its memory file to a Claude project, or attaching it to another chat.

@@ -149,8 +149,8 @@ test('the plugin files are complete and consistent', () => {
   for (const command of ['status', 'stats', 'map', 'view', 'find', 'save', 'off', 'on', 'private', 'share', 'forget', 'promote']) {
     const text = readFileSync(join(plugin, 'commands', `${command}.md`), 'utf8')
     assert.match(text, /^---\ndescription: /)
-    // claude.ai chat loads commands as skills without running their shell line: they say where they work.
-    assert.match(text, /this is not Claude Code or Cowork|outside Claude Code and Cowork/, `${command} says where it works`)
+    // claude.ai chat loads commands as skills without running their shell line: each says what to do there.
+    assert.match(text, /normal claude\.ai chat/, `${command} says what it does in a normal chat`)
   }
   for (const user of ['off', 'on', 'private', 'share', 'forget']) assert.match(readFileSync(join(plugin, 'commands', `${user}.md`), 'utf8'), /disable-model-invocation: true/, `${user} is the user's switch, not Claude's`)
   assert.ok(existsSync(join(plugin, 'skills', 'memory', 'SKILL.md')))

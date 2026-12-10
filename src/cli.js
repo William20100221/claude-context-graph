@@ -113,6 +113,7 @@ export async function importFile({ root, cfg, env = process.env, cwd = process.c
   if (messages.length === 0) return { ok: false, text: `No messages found in ${file}. Expected {"title": "...", "messages": [{"who": "person" or "claude", "at": "<time>", "text": "<the words>"}]}.` }
   const name = title || head.title
   const isid = importSid(conversation)
+  const before = await promptTurns(root, isid, conversationPath(root, isid))
   const added = await addToConversation(root, isid, messages)
   const turns = await promptTurns(root, isid, conversationPath(root, isid))
   const now = new Date().toISOString()
@@ -130,8 +131,18 @@ export async function importFile({ root, cfg, env = process.env, cwd = process.c
   })
   const what = `"${m.title}" (c${m.cid}): ${plural(added, 'new message')}, ${plural(turns.length, 'turn')} in all`
   if (!memoryOn(m)) return { ok: true, text: `Saved ${what}. Memory is off for it, so it was not indexed.` }
-  const saved = await saveSession({ root, sid: isid, meta: m, cfg, env, call, name: `c${m.cid}`, turnsOf: () => turns })
-  return { ok: true, text: `Saved ${what}. ${saved}` }
+  // Topics the file brings (a memory file made in a normal chat): its turn numbers count the
+  // file's own person messages, which follow the turns this conversation already had.
+  let brought = ''
+  if (head.topics?.length && added > 0) {
+    const { remember } = await import('./tools.js')
+    const offset = before.length
+    const topics = head.topics.slice(0, 200).map((t) => ({ ...t, id: null, turns: (Array.isArray(t.turns) ? t.turns : []).map((n) => Number(String(n).replace(/^t/i, '')) + offset).filter(Number.isInteger) }))
+    const r = await remember(root, isid, { chat: `c${m.cid}`, summary: name, topics }, cfg)
+    brought = ` ${r.isError ? `Its topics were not saved: ${r.text}` : `Its own topics: ${r.text.replace(/^\[context-graph\]\s*/, '')}`}`
+  }
+  const saved = await saveSession({ root, sid: isid, meta: await readMeta(root, isid) ?? m, cfg, env, call, name: `c${m.cid}`, turnsOf: () => turns })
+  return { ok: true, text: `Saved ${what}.${brought} ${saved}` }
 }
 
 export async function runCli(argv, { env = process.env, cwd = process.cwd(), call } = {}) {

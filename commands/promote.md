@@ -12,4 +12,4 @@ Target: $ARGUMENTS
 3. Write one or two lines that state the rule plainly, in the style CLAUDE.md already uses. Add them to the most fitting section of `CLAUDE.md` at the project root (create the file with a short heading if it does not exist). Do not copy the whole source; never copy secrets.
 4. Show the user the lines you added and the file you changed.
 
-If the context-graph recall and search tools are not available here (outside Claude Code and Cowork), say that this command works there, and stop.
+If the context-graph recall and search tools are not available here (a normal claude.ai chat), say that this command works in Claude Code, where the project has a CLAUDE.md, and stop.

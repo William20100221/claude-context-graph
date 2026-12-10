@@ -15,23 +15,24 @@
  * The prompt and Stop hooks also keep the session's journal (turns.js): the prompt as typed, and
  * Claude's final answer, which the transcript often does not hold yet when Stop runs (#10).
  */
-import { readdir, rm, stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { readdir, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { memoryOn } from './core/chat.js'
 import { surfaceNodes } from './core/graph.js'
 import { estimateTokens, sliceChars } from './core/text.js'
-import { loadConfig, memoryRoot, projectDirOf } from './config.js'
+import { isShared, loadConfig, memoryRoot, projectDirOf, projectFilesDir } from './config.js'
 import { noteCurrent, sweepPointers } from './current.js'
 import { CHILD_ENV, chooseIndexer, indexSession, readIndexerState, spawnIndexer } from './indexer.js'
 import { blockFor, inGap, indexable, loadViews, sameLine, startNote } from './memory.js'
 import { addToContext, charge, credit, endTurn, usedTopics } from './savings.js'
-import { assignCid, ensureProject, listSessions, locked, readGraph, readMeta, sessionWithCid, settleCid, updateMeta, writeMeta } from './store.js'
+import { assignCid, ensureProject, listSessions, locked, readGraph, readJson, readMeta, sessionWithCid, settleCid, updateMeta, writeJson, writeMeta } from './store.js'
 import { firstKey, promptTurnText, readTranscript, titleOf, turnsWithAnswers, wrappedCommand } from './transcript.js'
 import { noteAnswer, noteNonTurn, notePrompt, promptTurns } from './turns.js'
 import { refreshView } from './view.js'
-import { DROP_SUFFIX } from './imported.js'
+import { DROP_SUFFIX, fileHeader, looksLikeChatFile } from './imported.js'
 
 const context = (hookEventName, additionalContext) => (additionalContext ? { hookSpecificOutput: { hookEventName, additionalContext } } : undefined)
 
@@ -232,6 +233,41 @@ async function importDrop({ root, cfg, env, cwd, file }) {
   return result
 }
 
+/**
+ * Memory files saved in a normal claude.ai chat (CHAT_FORMAT) and uploaded to a Claude project:
+ * merged into the project's memory once each, by their content's hash.
+ */
+export async function importUploads({ root, cfg, env, cwd }) {
+  const filesDir = projectFilesDir(env)
+  if (!filesDir || !isShared(root, env)) return []
+  const seenFile = join(root, 'uploads-imported.json')
+  const seen = await readJson(seenFile, {})
+  const out = []
+  const walk = async (dir, depth) => {
+    let entries = []
+    try { entries = await readdir(dir, { withFileTypes: true }) } catch { return }
+    for (const e of entries.slice(0, 2000)) {
+      const p = join(dir, e.name)
+      if (e.isDirectory() && depth < 3) await walk(p, depth + 1)
+      if (!e.isFile()) continue
+      const s = await stat(p).catch(() => undefined)
+      if (!s || s.size > 20 * 1024 * 1024 || s.size < 20) continue
+      let raw
+      try { raw = await readFile(p, 'utf8') } catch { continue }
+      if (!looksLikeChatFile(raw.slice(0, 400))) continue
+      const hash = createHash('sha1').update(raw).digest('hex').slice(0, 20)
+      if (seen[hash]) continue
+      const { importFile } = await import('./cli.js')
+      const r = await importFile({ root, cfg, env, cwd, file: p, key: fileHeader(raw).conversation ? undefined : `chat:${hash.slice(0, 12)}` })
+      seen[hash] = { file: p, at: new Date().toISOString(), ok: r.ok }
+      out.push(r.text)
+    }
+  }
+  await walk(join(filesDir, 'uploads'), 0)
+  if (out.length) await writeJson(seenFile, seen)
+  return out
+}
+
 /** Conversation files left in the temp folder (the write's own hook did not run): save them. */
 async function sweepDrops({ root, cfg, env, cwd }) {
   const dir = tmpdir()
@@ -293,6 +329,7 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
   }
 
   if (event === 'prompt') {
+    const uploads = await importUploads({ root, cfg, env, cwd: projectDir }).catch(() => [])
     const typed = await typedCommand(input.prompt, { sid, pluginRoot, env, cwd: projectDir })
     if (typed) {
       await noteNonTurn(root, sid).catch(() => {})
@@ -318,8 +355,9 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
     const ctx = { shown: new Set(c.shown), listed: c.listed, toldSelf: c.toldSelf, hinted: new Set(c.hinted) }
     const block = await blockFor({ root, sid, meta, prompt, cfg, ctx })
     const moved = meta.renumbered && !meta.renumbered.told ? `[context-graph] Another session took c${meta.renumbered.from} at the same moment, so this chat is now c${meta.renumbered.to} in memory: its topics are c${meta.renumbered.to}n…, its turns c${meta.renumbered.to}t….` : ''
-    if (!block.text && !moved) return undefined
-    block.text = [moved, block.text].filter(Boolean).join('\n\n')
+    const merged = uploads.length ? `[context-graph] Memory files from a normal chat, found in the project's uploads, were merged into memory:\n${uploads.map((t) => `- ${t}`).join('\n')}` : ''
+    if (!block.text && !moved && !merged) return undefined
+    block.text = [merged, moved, block.text].filter(Boolean).join('\n\n')
     block.ids ??= []
     block.hinted ??= []
     await updateMeta(root, sid, (m) => {

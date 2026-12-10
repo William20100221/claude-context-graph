@@ -36,16 +36,29 @@ export function conversationOfFile(file) {
   return thread ? `thread:${thread[1]}` : name
 }
 
-/** A file's own title and conversation name, when it is an object { title, conversation, messages }. */
+/** The mark of a memory file saved in a normal claude.ai chat, where the plugin has no hooks or tools. */
+export const CHAT_FORMAT = 'context-graph-chat/1'
+
+const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
+
+/**
+ * A file's own title, conversation name and topics, when it is an object
+ * { format, title, conversation, messages, topics }. Topics cite turns by the number of the
+ * person's message in the file (1 for the first).
+ */
 export function fileHeader(raw) {
   try {
     const value = JSON.parse(String(raw ?? ''))
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
-    return { title: typeof value.title === 'string' && value.title.trim() ? value.title.trim() : undefined, conversation: typeof value.conversation === 'string' && value.conversation.trim() ? value.conversation.trim() : undefined }
+    const topics = Array.isArray(value.topics) ? value.topics.filter((t) => t && typeof t === 'object' && str(t.label) && str(t.gist)) : []
+    return { title: str(value.title), conversation: str(value.conversation), format: str(value.format), topics }
   } catch {
     return {}
   }
 }
+
+/** Whether a file's first bytes look like a memory file made in a normal chat. */
+export const looksLikeChatFile = (head) => /"format"\s*:\s*"context-graph-chat\//.test(String(head ?? ''))
 
 const PERSON = /^(?:person|user|human|principal|owner|member)$/i
 const CLAUDE = /^(?:claude|assistant|agent|coordinator|ai|bot|model)$/i

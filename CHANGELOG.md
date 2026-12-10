@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.2.0 (2026-12-10)
+
+The plugin does something useful in normal claude.ai chats, where claude.ai loads only its skill
+and commands (no hooks, no local tools).
+
+- `/context-graph:save` in a chat saves it as a memory file (`<title>.context-graph.json`, format
+  `context-graph-chat/1`): every message word for word, secrets left out, and the topics Claude
+  picked with the messages they cite.
+- A memory file uploaded to a Claude project is merged into the project's memory on the next
+  message there (once per file), with its own topics; `import --file` does the same in Claude
+  Code. A file's topics count turns from the person's first message in it.
+- In a chat, `find` and `map` search earlier chats with claude.ai's own chat search and any
+  attached memory file, `view` draws the chat as an interactive map, and the other commands say
+  plainly what applies there.
+
 ## 2.1.1 (2026-12-10)
 
 Save in a Claude project no longer needs a shell step, which a project thread can block.

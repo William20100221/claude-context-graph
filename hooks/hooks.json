@@ -1,5 +1,5 @@
 {
-  "description": "context-graph: memory note at session start and after compaction, matching topics per prompt, background indexing every few turns, before compaction and at session end",
+  "description": "context-graph: memory note at session start and after compaction, matching topics per prompt, background indexing every few turns, before compaction and at session end; saves a conversation file Claude writes",
   "hooks": {
     "SessionStart": [
       {
@@ -18,7 +18,7 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs\" prompt",
-            "timeout": 10
+            "timeout": 30
           }
         ]
       }
@@ -52,6 +52,18 @@
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs\" session-end",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs\" post-tool",
+            "timeout": 30
           }
         ]
       }

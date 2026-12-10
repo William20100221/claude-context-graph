@@ -1,6 +1,6 @@
 {
   "name": "claude-context-graph",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "type": "module",
   "description": "context-graph: memory of past sessions as a Claude Code plugin (hooks, MCP server, skill, commands, subagent) for Claude Code, Cowork and Claude projects. Install it as a plugin; this file only runs the tests and the benchmark.",

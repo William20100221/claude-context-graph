@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.1 (2026-12-10)
+
+Save in a Claude project no longer needs a shell step, which a project thread can block.
+
+- A `/context-graph:<command>` typed in a project is run by the prompt hook itself; Claude gets
+  its output instead of a command to run (`forget` still asks Claude to confirm first).
+- The whole conversation is saved from a file: Claude writes the chat or thread to
+  `/tmp/project-chat.context-graph.json` (or `thread-<id>.context-graph.json`) with the Write
+  tool, and a new PostToolUse hook saves it at once, reports the result and removes the file. A
+  file the hook missed is saved when the turn ends. `import --file` still works, and takes the
+  conversation's name from the file.
+- `/context-graph:save` run as a skill says what to do when its own shell step is blocked.
+
 ## 2.1.0 (2026-12-10)
 
 Saving works in Claude projects.

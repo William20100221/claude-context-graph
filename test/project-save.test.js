@@ -1,6 +1,7 @@
 // Saving a whole Claude project conversation: commands typed as a thread's message, and import.
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
@@ -38,12 +39,20 @@ const chat = [
   { id: 'm6', created_at: '2026-12-01T09:12:00Z', author: 'user', author_name: 'W', body: '/context-graph:save' }
 ]
 
-test('a /context-graph command typed in a project thread is handed to Claude to run, with the session id', async () => {
+test('a /context-graph command typed in a project thread is run by the hook itself, with no shell step', async () => {
   const p = project()
   const out = await runHook('prompt', { session_id: 'thread-1', prompt: wake('/context-graph:save'), cwd: p.dir }, { env: p.env, pluginRoot: '/plugin' })
   const note = out.hookSpecificOutput.additionalContext
   assert.match(note, /typed \/context-graph:save/)
-  assert.match(note, /node "[\\/]plugin[\\/]scripts[\\/]cli\.mjs" save --session thread-1/)
+  assert.match(note, /the plugin ran it for you; do not run it again/)
+  assert.match(note, /<context-graph-output>\n[^]*read_project_chat[^]*context-graph\.json/)
+  assert.doesNotMatch(note, /run it yourself/)
+  const status = (await runHook('prompt', { session_id: 'thread-1', prompt: wake('/context-graph:status'), cwd: p.dir }, { env: p.env, pluginRoot: '/plugin' })).hookSpecificOutput.additionalContext
+  assert.match(status, /context-graph memory for/)
+  // forget deletes memory: Claude confirms, then runs it.
+  const forget = (await runHook('prompt', { session_id: 'thread-1', prompt: wake('/context-graph:forget all'), cwd: p.dir }, { env: p.env, pluginRoot: '/plugin' })).hookSpecificOutput.additionalContext
+  assert.match(forget, /confirm with the person/)
+  assert.match(forget, /node "[\\/]plugin[\\/]scripts[\\/]cli\.mjs" forget --session thread-1 'all'/)
   // Not a turn of the thread.
   assert.equal((await readMeta(p.root, 'thread-1'))?.turnCount ?? 0, 0)
   // Only the person's own message counts, not a relay's or the system's.
@@ -63,7 +72,7 @@ test('save in a project also says how to save the whole conversation', async () 
   await runHook('stop', { ...input, last_assistant_message: 'Monday it is.' }, { env: p.env })
   const out = await runCli(['save', '--session', 'coord-1'], { env: p.env, cwd: p.dir })
   assert.match(out, /read_project_chat/)
-  assert.match(out, /import --conversation/)
+  assert.match(out, /project-chat\.context-graph\.json/)
   // Outside a project, save says nothing about it.
   const plain = await runCli(['save', '--session', 'coord-1'], { env: { ...p.env, CLAUDE_CODE_PROJECTS_SESSION: '' }, cwd: p.dir })
   assert.doesNotMatch(plain, /read_project_chat/)
@@ -113,7 +122,8 @@ test('import reads the simple form and JSON lines, and refuses a file with no me
   const file = join(p.s.base, 'empty.json')
   writeFileSync(file, '[]')
   assert.match(await runCli(['import', '--conversation', 'x', '--file', file], { env: p.env, cwd: p.dir }), /No messages found/)
-  assert.match(await runCli(['import', '--file', file], { env: p.env, cwd: p.dir }), /Usage: import/)
+  assert.match(await runCli(['import', '--file', file], { env: p.env, cwd: p.dir }), /Name the conversation/)
+  assert.match(await runCli(['import'], { env: p.env, cwd: p.dir }), /Usage: import/)
 })
 
 test('in self mode an imported conversation is saved through remember with its own number', async () => {
@@ -126,4 +136,29 @@ test('in self mode an imported conversation is saved through remember with its o
   const saved = await remember(p.root, 'the-asking-session', { chat: `c${cid}`, topics: [{ label: 'Billing on Postgres 16', gist: 'Billing uses Postgres 16, not MySQL.', kind: 'decision', turns: [1] }] }, p.s.cfg)
   assert.doesNotMatch(saved.text, /Only this session/)
   assert.equal(Object.keys((await readGraph(p.root, importSid('thread:cmsg_9'))).nodes).length, 1)
+})
+
+test('a conversation file Claude writes is saved by the hook at once, and removed; one left behind is saved at Stop', async () => {
+  const p = project()
+  const dir = mkdtempSync(join(tmpdir(), 'cg-drop-'))
+  const file = join(dir, 'project-chat.context-graph.json')
+  writeFileSync(file, JSON.stringify({ title: 'Billing plans', messages: chat }))
+  const input = { session_id: 'writer-1', cwd: p.dir, tool_name: 'Write', tool_input: { file_path: file, content: '...' } }
+  const out = await runHook('post-tool', input, { env: p.env })
+  assert.match(out.hookSpecificOutput.additionalContext, /Saved "Billing plans" \(c\d+\): 4 new messages, 2 turns in all/)
+  assert.equal(existsSync(file), false)
+  assert.equal((await readMeta(p.root, importSid('project-chat'))).imported.conversation, 'project-chat')
+  // Other files and tools are left alone.
+  assert.equal(await runHook('post-tool', { ...input, tool_input: { file_path: join(dir, 'notes.json') } }, { env: p.env }), undefined)
+  // A bad file stays, with the reason.
+  writeFileSync(file, '[]')
+  assert.match((await runHook('post-tool', input, { env: p.env })).hookSpecificOutput.additionalContext, /Could not save[^]*No messages/)
+  assert.equal(existsSync(file), true)
+  rmSync(file)
+  // A thread's file, written where the hook did not see it, is saved when the turn ends.
+  const left = join(tmpdir(), `thread-cmsg_${process.pid}.context-graph.json`)
+  writeFileSync(left, JSON.stringify(chat.slice(0, 3)))
+  await runHook('stop', { session_id: 'writer-1', cwd: p.dir }, { env: p.env })
+  assert.equal(existsSync(left), false)
+  assert.ok(await readMeta(p.root, importSid(`thread:cmsg_${process.pid}`)))
 })

@@ -23,6 +23,30 @@ import { sessionDir } from './store.js'
 
 export const CONVERSATION_FILE = 'conversation.jsonl'
 
+/** A file Claude writes for the plugin to save (hooks.js imports it when it is written). */
+export const DROP_SUFFIX = '.context-graph.json'
+
+/** The conversation a drop file names: project-chat.context-graph.json, thread-<id>.context-graph.json. */
+export function conversationOfFile(file) {
+  const base = String(file).split(/[\\/]/).pop() ?? ''
+  if (!base.endsWith(DROP_SUFFIX)) return undefined
+  const name = base.slice(0, -DROP_SUFFIX.length).trim()
+  if (!name) return undefined
+  const thread = /^thread[-_:](.+)$/i.exec(name)
+  return thread ? `thread:${thread[1]}` : name
+}
+
+/** A file's own title and conversation name, when it is an object { title, conversation, messages }. */
+export function fileHeader(raw) {
+  try {
+    const value = JSON.parse(String(raw ?? ''))
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+    return { title: typeof value.title === 'string' && value.title.trim() ? value.title.trim() : undefined, conversation: typeof value.conversation === 'string' && value.conversation.trim() ? value.conversation.trim() : undefined }
+  } catch {
+    return {}
+  }
+}
+
 const PERSON = /^(?:person|user|human|principal|owner|member)$/i
 const CLAUDE = /^(?:claude|assistant|agent|coordinator|ai|bot|model)$/i
 

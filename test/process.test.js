@@ -145,7 +145,7 @@ test('the plugin files are complete and consistent', () => {
   assert.equal(manifest.name, 'context-graph')
   for (const url of [manifest.homepage, manifest.repository]) assert.equal(url, 'https://github.com/William20100221/claude-context-graph')
   const hooks = JSON.parse(readFileSync(join(plugin, 'hooks', 'hooks.json'), 'utf8')).hooks
-  assert.deepEqual(Object.keys(hooks).sort(), ['PreCompact', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'])
+  assert.deepEqual(Object.keys(hooks).sort(), ['PostToolUse', 'PreCompact', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'])
   for (const command of ['status', 'stats', 'map', 'view', 'find', 'save', 'off', 'on', 'private', 'share', 'forget', 'promote']) {
     const text = readFileSync(join(plugin, 'commands', `${command}.md`), 'utf8')
     assert.match(text, /^---\ndescription: /)

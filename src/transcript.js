@@ -70,7 +70,13 @@ export function wrappedCommand(raw) {
     const person = (m[1] === 'message' && /\btrigger\s*=\s*["']true["']/.test(m[2]) && !/\bfrom\s*=\s*["'](?:system|agent|bot)["']/.test(m[2])) || m[1] === 'cited'
     if (!person) continue
     const hit = /^\/context-graph:([a-z]+)(?:[ \t]+([^\n]*))?$/i.exec(unescapeXml(m[3]).trim())
-    if (hit) return { command: hit[1].toLowerCase(), args: (hit[2] ?? '').trim() }
+    if (!hit) continue
+    // Where it was typed: a thread's first message (its id is the thread's) started that thread
+    // for the command, so it was typed in the project chat; a later message was typed in the thread.
+    const thread = /<thread\b[^>]*\bts\s*=\s*["']([^"']+)["']/i.exec(text)?.[1]
+    const id = /\bid\s*=\s*["']([^"']+)["']/i.exec(m[2])?.[1]
+    const where = m[1] === 'cited' || !thread ? undefined : id && id === thread ? 'project-chat' : `thread:${thread}`
+    return { command: hit[1].toLowerCase(), args: (hit[2] ?? '').trim(), ...(where ? { where } : {}) }
   }
   return undefined
 }

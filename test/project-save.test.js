@@ -58,7 +58,7 @@ test('a /context-graph command typed in a project thread is run by the hook itse
   // Only the person's own message counts, not a relay's or the system's.
   assert.equal(wrappedCommand(wake('/context-graph:save', 'trigger="true" from="system"')), undefined)
   assert.equal(wrappedCommand('/context-graph:save'), undefined)
-  assert.deepEqual(wrappedCommand(wake('/context-graph:find billing db')), { command: 'find', args: 'billing db' })
+  assert.deepEqual(wrappedCommand(wake('/context-graph:find billing db')), { command: 'find', args: 'billing db', where: 'project-chat' })
   assert.deepEqual(wrappedCommand('<coordinator-relay><relay from="coordinator"><cited author="user">/context-graph:map</cited><note>please</note></relay></coordinator-relay>'), { command: 'map', args: '' })
   // An ordinary message is unchanged.
   assert.equal(wrappedCommand(wake('save the file please')), undefined)
@@ -198,4 +198,24 @@ test('a memory file saved in a normal chat brings its own topics, and is merged 
   // Outside a Claude project, uploads are not looked at.
   const plain = sandbox({ indexer: 'local' })
   assert.equal(await runHook('prompt', { session_id: 'x', cwd: plain.project, prompt: 'hi' }, { env: plain.env }), undefined)
+})
+
+test('save as a thread\'s first message saves the project chat; typed later in a thread, that thread', async () => {
+  const p = project()
+  const root = '<wake reason="mention"><project id="chan_1" type="project"><thread ts="cmsg_T1"><message trigger="true" from="human" trust="principal" author="W" id="cmsg_T1">/context-graph:save</message></thread></project></wake>'
+  const first = (await runHook('prompt', { session_id: 'th-1', prompt: root, cwd: p.dir }, { env: p.env, pluginRoot: '/plugin' })).hookSpecificOutput.additionalContext
+  assert.match(first, /typed the command in the project chat[^]*save the project chat, not this thread[^]*read_project_chat/)
+  assert.match(first, /project-chat\.context-graph\.json/)
+  assert.doesNotMatch(first, /thread-cmsg_T1/)
+  const later = root.replace('id="cmsg_T1">', 'id="cmsg_T9">')
+  const inThread = (await runHook('prompt', { session_id: 'th-1', prompt: later, cwd: p.dir }, { env: p.env, pluginRoot: '/plugin' })).hookSpecificOutput.additionalContext
+  assert.match(inThread, /typed the command in this thread[^]*read_thread \(thread_id cmsg_T1\)/)
+  assert.match(inThread, /thread-cmsg_T1\.context-graph\.json/)
+  assert.deepEqual(wrappedCommand(later), { command: 'save', args: '', where: 'thread:cmsg_T1' })
+  // A thread file that holds only the command says to save the project chat instead.
+  const dir = mkdtempSync(join(tmpdir(), 'cg-drop-'))
+  const file = join(dir, 'thread-cmsg_T1.context-graph.json')
+  writeFileSync(file, JSON.stringify({ messages: [{ who: 'person', text: '/context-graph:save' }] }))
+  const out = await runHook('post-tool', { session_id: 'th-1', cwd: p.dir, tool_name: 'Write', tool_input: { file_path: file } }, { env: p.env })
+  assert.match(out.hookSpecificOutput.additionalContext, /holds only the \/context-graph command[^]*save the project chat instead/)
 })

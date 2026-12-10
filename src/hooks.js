@@ -214,7 +214,7 @@ export async function typedCommand(rawPrompt, { sid, pluginRoot, env, cwd, run }
   const runCli = run ?? (await import('./cli.js')).runCli
   let output
   try {
-    output = await runCli([typed.command, '--session', sid, ...args], { env, cwd })
+    output = await runCli([typed.command, '--session', sid, ...(typed.where ? ['--where', typed.where] : []), ...args], { env, cwd })
   } catch (error) {
     output = `context-graph: ${error?.message ?? error}`
   }

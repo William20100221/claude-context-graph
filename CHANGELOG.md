@@ -12,6 +12,8 @@ Save in a Claude project no longer needs a shell step, which a project thread ca
   file the hook missed is saved when the turn ends. `import --file` still works, and takes the
   conversation's name from the file.
 - `/context-graph:save` run as a skill says what to do when its own shell step is blocked.
+- Windows: taking the memory lock while another process is just releasing it waits instead of
+  failing with EPERM.
 
 ## 2.1.0 (2026-12-10)
 

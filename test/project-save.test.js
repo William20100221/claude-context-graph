@@ -162,3 +162,40 @@ test('a conversation file Claude writes is saved by the hook at once, and remove
   assert.equal(existsSync(left), false)
   assert.ok(await readMeta(p.root, importSid(`thread:cmsg_${process.pid}`)))
 })
+
+test('a memory file saved in a normal chat brings its own topics, and is merged once when uploaded to a project', async () => {
+  const p = project()
+  const card = {
+    format: 'context-graph-chat/1',
+    conversation: 'chat:trip-plans-2026-12-10',
+    title: 'Trip plans',
+    messages: [
+      { who: 'person', text: 'Book the Kyoto ryokan for 12 to 15 March.' },
+      { who: 'claude', text: 'Booked: Kyoto ryokan, 12-15 March.' },
+      { who: 'person', text: 'Use the rail pass, not domestic flights.' },
+      { who: 'claude', text: 'Rail pass it is.' }
+    ],
+    topics: [
+      { label: 'Kyoto ryokan booking', gist: 'Ryokan in Kyoto booked for 12-15 March.', kind: 'decision', turns: [1] },
+      { label: 'Rail pass over flights', gist: 'Travel by rail pass, not domestic flights.', kind: 'decision', aliases: ['JR pass'], turns: [2] }
+    ]
+  }
+  const uploads = join(p.env.CONTEXT_GRAPH_PROJECT_FILES, 'uploads', 'hearth')
+  mkdirSync(uploads, { recursive: true })
+  writeFileSync(join(uploads, 'file_01abc'), JSON.stringify(card))
+  writeFileSync(join(uploads, 'file_other'), JSON.stringify({ hello: 'not a memory file' }))
+  const out = await runHook('prompt', { session_id: 'proj-1', cwd: p.dir, prompt: 'what did we book in Kyoto?' }, { env: p.env })
+  const note = out.hookSpecificOutput.additionalContext
+  assert.match(note, /Memory files from a normal chat[^]*Saved "Trip plans" \(c\d+\): 4 new messages, 2 turns in all/)
+  const sid = importSid('chat:trip-plans-2026-12-10')
+  const nodes = Object.values((await readGraph(p.root, sid)).nodes)
+  assert.ok(nodes.some((n) => n.label === 'Rail pass over flights'))
+  const found = await search(p.root, 'someone-else', { query: 'JR pass' })
+  assert.match(found.text, /Rail pass over flights/)
+  // Once only: the next message merges nothing again.
+  const again = await runHook('prompt', { session_id: 'proj-1', cwd: p.dir, prompt: 'thanks' }, { env: p.env })
+  assert.doesNotMatch(again?.hookSpecificOutput?.additionalContext ?? '', /Memory files from a normal chat/)
+  // Outside a Claude project, uploads are not looked at.
+  const plain = sandbox({ indexer: 'local' })
+  assert.equal(await runHook('prompt', { session_id: 'x', cwd: plain.project, prompt: 'hi' }, { env: plain.env }), undefined)
+})

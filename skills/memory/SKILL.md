@@ -10,7 +10,7 @@ Every session in this project is remembered as a small graph of topics: decision
 - `c3` a session, `c3n12` a topic of it, `c3t7` its turn 7, `t7` turn 7 of *this* session.
 - `[context-graph] This chat is c9 in memory` tells you this session's own number.
 
-If the recall, search and remember tools are not available here, this memory is out of reach (it lives in Claude Code, Cowork and Claude project threads): answer without it.
+If the recall, search and remember tools are not available here, see "In a normal claude.ai chat" below.
 
 ## Reading
 
@@ -31,6 +31,13 @@ If the recall, search and remember tools are not available here, this memory is 
 ## Showing it
 
 `/context-graph:view` draws the memory as an interactive map (sessions, topics, links, exact sources) and `/context-graph:stats` reports the tokens memory saved. Where the user cannot type slash commands (a Claude project thread), run `node "${CLAUDE_PLUGIN_ROOT}/scripts/cli.mjs" view` (or `stats --session "${CLAUDE_SESSION_ID}"`) yourself and pass on its one-line result; attach the map file it names when your replies can carry files.
+
+## In a normal claude.ai chat
+
+There the plugin has no hooks or tools and stores nothing, so memory works through the person's own files and claude.ai's own chat history:
+
+- For earlier work, search the person's earlier chats with claude.ai's past-chats tools (`conversation_search`, `recent_chats`) when you have them, and read any `*.context-graph.json` memory file attached to the chat or in its project's knowledge (its `topics` cite the person's messages by number; `messages` hold them word for word).
+- When the person asks to remember or save the chat, follow `/context-graph:save`: it saves the chat as a memory file (format `context-graph-chat/1`) they can download. Uploaded to a Claude project, the file is merged into that project's memory on the next message there.
 
 ## Privacy and control (the user's, not yours)
 

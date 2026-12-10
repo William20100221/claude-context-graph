@@ -92,11 +92,18 @@ export function projectSlug(dir) {
 
 export const projectRoot = (dir, env = process.env) => join(home(env), 'projects', projectSlug(dir))
 
+/** The Claude project's files folder, when this session runs in a Claude project thread. */
+export function projectFilesDir(env = process.env) {
+  if (env.CLAUDE_CODE_PROJECTS_SESSION !== '1') return undefined
+  const files = env.CONTEXT_GRAPH_PROJECT_FILES || '/mnt/project-files'
+  return existsSync(files) ? files : undefined
+}
+
 /** The Claude project's shared memory folder, when this session runs in a Claude project thread. */
 export function sharedRoot(env = process.env) {
-  if (env.CONTEXT_GRAPH_SHARED === '0' || env.CLAUDE_CODE_PROJECTS_SESSION !== '1') return undefined
-  const files = env.CONTEXT_GRAPH_PROJECT_FILES || '/mnt/project-files'
-  return existsSync(files) ? join(files, '.context-graph') : undefined
+  if (env.CONTEXT_GRAPH_SHARED === '0') return undefined
+  const files = projectFilesDir(env)
+  return files ? join(files, '.context-graph') : undefined
 }
 
 const userHome = (env) => env.HOME || env.USERPROFILE || homedir()

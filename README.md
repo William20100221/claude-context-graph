@@ -74,7 +74,7 @@ starts a new store and does not read v0.1's files (`graph.json`, `src/`, `state/
 | Claude project threads | everything | one memory for the whole project, in its files: `.context-graph/` | on the spot without a model (`claude -p` is not signed in there) |
 | Cowork | everything (the memory tools when Cowork runs on your computer) | in the folder you connected: `<folder>/.claude/context-graph/`, so it outlasts each task | Haiku when it can, else without a model |
 | Claude Code on the web, outside a project | everything | in the session's container, which is thrown away later | without a model |
-| claude.ai chat | only the skill and commands load, with no hooks or tools to back them | | |
+| Normal claude.ai chats | the skill and commands (claude.ai loads no plugin hooks or local tools there): `save` makes a memory file, `find` and `map` search earlier chats with claude.ai's own chat search, `view` draws the chat as a map | in the memory file you download; upload it to a Claude project and it joins that project's memory | by Claude, as it saves |
 
 In a Claude project, every thread sees what the others settled: a thread that fixed the login bug
 yesterday is found by a thread that touches login today, even in another repository. Threads
@@ -129,6 +129,18 @@ The switches (`off`, `on`, `private`, `share`, `forget`) are yours only: Claude 
 you type them. In a Claude project, type the commands as a message, in the project chat or in a
 thread: the plugin's hook runs them and gives Claude the result (2.1.1). You can also ask in words
 ("show me the memory map").
+
+### Normal claude.ai chats
+
+claude.ai loads only a plugin's skills and commands in normal chats, with no hooks and no local
+tools, so nothing can be stored there on its own. Type `/context-graph:save` in a chat and Claude
+saves it as a memory file, `<title>.context-graph.json` (format `context-graph-chat/1`): every
+message word for word (secrets left out), plus the topics Claude picked, each citing its messages.
+Upload the file to a Claude project and it is merged into that project's memory on the next
+message there, once. Attach it to a later chat to carry on where you left off, or add it to a
+Claude Code project's memory with `node scripts/cli.mjs import --file <file>`. `/context-graph:find`
+and `:map` in a chat search your earlier chats with claude.ai's own chat search (turn it on in
+claude.ai's memory settings) and any memory file attached, and `:view` draws the chat as a map.
 
 ### Saving a whole Claude project conversation
 

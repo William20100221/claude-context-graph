@@ -7,4 +7,4 @@ allowed-tools: Bash(node:*)
 
 Show the report above to the user exactly as printed, in a code block. Add one short sentence only if it shows a problem (for example indexing errors), saying what to check.
 
-If the line above is still a `node` command rather than its output, this is not Claude Code or Cowork: say that this command works there, and stop.
+If the line above is still a `node` command rather than its output, this is a normal claude.ai chat, where the plugin has no hooks or tools and stores nothing. Tell the person in two or three sentences: in normal chats, `/context-graph:save` saves a chat as a memory file they can download, upload to a Claude project (it is merged into that project's memory) or attach to a later chat, and `/context-graph:find` searches earlier chats with claude.ai's own past-chats tools (`conversation_search`, `recent_chats`), if you have them. The full memory, with notes on every prompt, runs in Claude Code, Cowork and Claude projects.

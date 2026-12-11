@@ -191,7 +191,7 @@ async function account(root, sid, input, entries) {
   })
 }
 
-const RUNNABLE = new Set(['status', 'stats', 'map', 'view', 'find', 'save', 'off', 'on', 'private', 'share', 'forget'])
+const RUNNABLE = new Set(['status', 'stats', 'map', 'view', 'find', 'save', 'hub', 'off', 'on', 'private', 'share', 'forget'])
 
 const shellQuote = (text) => `'${String(text).replace(/'/g, `'\\''`)}'`
 
@@ -222,6 +222,9 @@ export async function typedCommand(rawPrompt, { sid, pluginRoot, env, cwd, run }
     '<context-graph-output>', String(output).trim(), '</context-graph-output>',
     'Do what the output asks, if anything, then tell the person the result in one line. Do not say that this thread cannot run the command.'].join('\n')
 }
+
+/** The tool that writes hub files into an artifact's database (claude-artifacts' db_write_files). */
+const HUB_TOOLS = /(?:^|__)db_write_files$/
 
 const DROP_TOOLS = /^(?:Write|Edit|MultiEdit)$|(?:^|_|-)(?:write|create|edit)_?file(?:_|-|$)/i
 
@@ -382,10 +385,23 @@ export async function runHook(event, input, { env = process.env, pluginRoot, sta
 
   // A conversation Claude wrote down to be saved (projectSaveGuide): save it now and say so.
   if (event === 'post-tool') {
+    // Claude sent hub files to the Memory artifact (hub.js): note them as sent, and its slug.
+    if (HUB_TOOLS.test(String(input.tool_name ?? ''))) {
+      const { markSynced } = await import('./hub.js')
+      const reply = JSON.stringify(input.tool_response ?? '')
+      const ok = !/refus|error|denied|conflict|not permitted/i.test(reply) || /already exists/i.test(reply)
+      await markSynced(root, { projectDir, env, slug: input.tool_input?.slug, files: input.tool_input?.files, ok }).catch(() => {})
+      return undefined
+    }
     const file = input.tool_input?.file_path ?? input.tool_input?.path
     if (typeof file !== 'string' || !file.endsWith(DROP_SUFFIX) || !DROP_TOOLS.test(String(input.tool_name ?? ''))) return undefined
     const result = await importDrop({ root, cfg, env, cwd: projectDir, file })
-    return context('PostToolUse', `[context-graph] ${result.ok ? '' : 'Could not save the conversation file: '}${result.text}`)
+    let text = `[context-graph] ${result.ok ? '' : 'Could not save the conversation file: '}${result.text}`
+    if (result.ok) {
+      const { withHub } = await import('./cli.js')
+      text = await withHub(text, { root, projectDir, env, cfg, sids: [result.sid, sid].filter(Boolean) })
+    }
+    return context('PostToolUse', text)
   }
 
   // The answer the turn ended with, which the transcript may not hold yet (#10).

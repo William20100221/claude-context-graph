@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.3.0 (2026-12-11)
+
+Memory in the claude.ai sidebar: one map of every chat's memory that every chat can read.
+
+- `/context-graph:hub` publishes the Memory page (`assets/memory-hub.html`) as an artifact, gives it
+  a database only you and its editors can read, and pins it to your sidebar.
+- `/context-graph:save` adds the conversation to Memory: from Claude Code, Cowork and Claude
+  projects the plugin writes the conversation's card and topics as files and Claude sends them with
+  `db_write_files` (no shell step); in a normal claude.ai chat Claude writes them itself. A post-tool
+  hook notes what was sent and the artifact's id, so the same content is never offered twice.
+- In any chat, `find`, `map` and `view` read Memory when the chat has artifact database tools.
+- The Memory page draws every saved conversation with its topics, links conversations that share
+  topics, searches all of them, opens a topic's gist and the words it came from, answers questions
+  across every chat ("Ask memory"), copies the whole map as text for a chat without artifact tools,
+  and takes memory files saved in a chat. It keeps the newest save of each conversation.
+- Private sessions never go to Memory. Labels and gists reach it as plain text (no `&#34;`).
+- Setting `hub` (default `true`): `false` stops save from offering conversations to Memory.
+
 ## 2.2.1 (2026-12-10)
 
 - `/context-graph:save` typed in the project chat starts a thread that holds only the command:

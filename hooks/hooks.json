@@ -1,5 +1,5 @@
 {
-  "description": "context-graph: memory note at session start and after compaction, matching topics per prompt, background indexing every few turns, before compaction and at session end; saves a conversation file Claude writes",
+  "description": "context-graph: memory note at session start and after compaction, matching topics per prompt, background indexing every few turns, before compaction and at session end; saves a conversation file Claude writes; notes what Claude sent to the Memory artifact",
   "hooks": {
     "SessionStart": [
       {
@@ -58,7 +58,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit",
+        "matcher": "Write|Edit|MultiEdit|mcp__.*db_write_files",
         "hooks": [
           {
             "type": "command",

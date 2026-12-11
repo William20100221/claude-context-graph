@@ -67,7 +67,9 @@ export const DEFAULTS = Object.freeze({
    * Keep the memory map (/context-graph:view) current: redrawn after indexing at most this often, in
    * a Claude project's files always, on a computer once a map has been made. 0 turns it off.
    */
-  mapRefreshMinutes: 10
+  mapRefreshMinutes: 10,
+  // Offer each saved conversation to the person's Memory artifact in the claude.ai sidebar (hub.js).
+  hub: true
 })
 
 export const INDEXERS = ['auto', 'haiku', 'local', 'self', 'off']

@@ -12,6 +12,8 @@
  *                       project, also say how to save the whole conversation (import)
  *   import --conversation <name> --file <path> [--title <t>]
  *                       save a conversation Claude read itself (a Claude project's chat or thread)
+ *   hub [--all]         put Memory in the claude.ai sidebar (an artifact every chat can read), or send
+ *                       it the conversations it does not have yet (hub.js)
  *   off | on            stop or resume memory for this session
  *   private | share     hide this session from other sessions, or share it again
  *   forget [this|cN|all]  delete stored memory
@@ -150,7 +152,22 @@ export async function importFile({ root, cfg, env = process.env, cwd = process.c
     brought = ` ${r.isError ? `Its topics were not saved: ${r.text}` : `Its own topics: ${r.text.replace(/^\[context-graph\]\s*/, '')}`}`
   }
   const saved = await saveSession({ root, sid: isid, meta: await readMeta(root, isid) ?? m, cfg, env, call, name: `c${m.cid}`, turnsOf: () => turns })
-  return { ok: true, text: `Saved ${what}.${brought} ${saved}` }
+  return { ok: true, sid: isid, text: `Saved ${what}.${brought} ${saved}` }
+}
+
+/**
+ * A result, followed by the files that add its conversations to the person's Memory artifact in
+ * the claude.ai sidebar (hub.js), when there is something new to send. Never fails the result.
+ */
+export async function withHub(text, { root, projectDir, env, cfg, sids }) {
+  if (cfg?.hub === false || !sids?.length) return text
+  try {
+    const { exportHub } = await import('./hub.js')
+    const exported = await exportHub(root, { projectDir, env, sids })
+    return exported.text ? `${text}\n\n${exported.text}` : text
+  } catch {
+    return text
+  }
 }
 
 export async function runCli(argv, { env = process.env, cwd = process.cwd(), call } = {}) {
@@ -234,9 +251,15 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       const { recall } = await import('./tools.js')
       return (await recall(root, sid, { id: rest.join(' '), depth: 1 }, cfg)).text
     }
+    case 'hub': {
+      const { exportHub, hubSetupGuide, readHub } = await import('./hub.js')
+      const hub = await readHub(root)
+      const exported = await exportHub(root, { projectDir, env, all: rest.includes('--all') })
+      return hubSetupGuide(hub, exported)
+    }
     case 'save': {
       const result = await saveSession({ root, sid, meta, cfg, env, call, name, turnsOf })
-      if (!inProject(env) || meta?.imported) return result
+      if (!inProject(env) || meta?.imported) return withHub(result, { root, projectDir, env, cfg, sids: sid ? [sid] : [] })
       const saved = []
       for (const { sid: s, meta: m } of await listSessions(root)) {
         if (!m.imported || m.forgotten) continue
@@ -250,7 +273,8 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
       const key = (argValue(rest, '--conversation') ?? argValue(rest, '--key'))?.trim()
       const title = argValue(rest, '--title')?.trim()
       if (!file) return 'Usage: import --file <messages.json> [--conversation <name, e.g. project-chat or thread:<id>>] [--title <title>]'
-      return (await importFile({ root, cfg, env, cwd, call, file: resolve(cwd, file), key, title })).text
+      const r = await importFile({ root, cfg, env, cwd, call, file: resolve(cwd, file), key, title })
+      return r.ok ? withHub(r.text, { root, projectDir, env, cfg, sids: r.sid ? [r.sid] : [] }) : r.text
     }
     case 'off':
     case 'on':
@@ -310,6 +334,6 @@ export async function runCli(argv, { env = process.env, cwd = process.cwd(), cal
     case 'where':
       return sid ? sessionDir(root, sid) : root
     default:
-      return `Unknown command "${command}". Commands: status, stats, map, view, find, recall, save, import, off, on, private, share, forget.`
+      return `Unknown command "${command}". Commands: status, stats, map, view, find, recall, save, import, hub, off, on, private, share, forget.`
   }
 }

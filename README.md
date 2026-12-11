@@ -8,7 +8,9 @@ match it ride along (no model call; most prompts get nothing). Claude follows an
 earlier words when it needs them. A compaction loses nothing and `/clear` costs nothing.
 
 It works in **Claude Code** (terminal, desktop app, IDE), in **Cowork**, and across every thread of
-a **Claude project**, where all threads share one memory. `/context-graph:view` draws it as a map.
+a **Claude project**, where all threads share one memory. `/context-graph:view` draws it as a map,
+and `/context-graph:hub` pins one **Memory** map of every chat to your claude.ai sidebar, which every
+chat can read (2.3.0).
 
 ```
 you:     Is the Redis session store TTL still 7 days?
@@ -74,7 +76,7 @@ starts a new store and does not read v0.1's files (`graph.json`, `src/`, `state/
 | Claude project threads | everything | one memory for the whole project, in its files: `.context-graph/` | on the spot without a model (`claude -p` is not signed in there) |
 | Cowork | everything (the memory tools when Cowork runs on your computer) | in the folder you connected: `<folder>/.claude/context-graph/`, so it outlasts each task | Haiku when it can, else without a model |
 | Claude Code on the web, outside a project | everything | in the session's container, which is thrown away later | without a model |
-| Normal claude.ai chats | the skill and commands (claude.ai loads no plugin hooks or local tools there): `save` makes a memory file, `find` and `map` search earlier chats with claude.ai's own chat search, `view` draws the chat as a map | in the memory file you download; upload it to a Claude project and it joins that project's memory | by Claude, as it saves |
+| Normal claude.ai chats | the skill and commands (claude.ai loads no plugin hooks or local tools there): `save` adds the chat to Memory in your sidebar (or makes a memory file), `find` and `map` read Memory and search earlier chats with claude.ai's own chat search | in the Memory artifact pinned in your sidebar, or the memory file you download | by Claude, as it saves |
 
 In a Claude project, every thread sees what the others settled: a thread that fixed the login bug
 yesterday is found by a thread that touches login today, even in another repository. Threads
@@ -110,12 +112,29 @@ In a Claude project it is saved in the project's files as `context-graph/memory-
 private sessions) and redrawn as threads work, so it is always there to open. In Cowork it goes in
 your folder's `.claude/context-graph/`.
 
+## Memory in the sidebar
+
+claude.ai doesn't let a plugin add its own sidebar item, but an artifact pinned there can keep data.
+`/context-graph:hub` (once, in Claude Code or a Claude project) publishes the **Memory** page, gives
+it a database only you and editors you add can read, and pins it. After that,
+`/context-graph:save` anywhere adds that conversation to it: from Claude Code, Cowork and projects
+the plugin writes the conversation's card and topics as files in the work folder
+(`.claude/context-graph-hub/`, ignored by git) and Claude sends them with `db_write_files`; in a
+normal chat Claude writes them itself. `find`, `map` and `view` in any chat read it back.
+
+The page draws every saved conversation with its topics around it, red lines between chats that
+share topics, search across all of them, each topic's gist and the words it came from, "Ask
+memory" (a question answered across every chat), "Copy memory for a chat" (the whole map as text,
+for a chat without artifact tools), and "Add a memory file" for files saved in a chat. Each
+conversation keeps its newest save. Private sessions never go there.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `/context-graph:status` | What is stored and where, this session's state, how indexing runs, the last problem |
 | `/context-graph:view` | The memory map in your browser |
+| `/context-graph:hub` | Pin the Memory map of every chat to your claude.ai sidebar, or send it what it lacks |
 | `/context-graph:stats` | Tokens memory saved and what it cost, for this session and the project |
 | `/context-graph:map` | Every remembered session with its main topics, as text |
 | `/context-graph:find <words>` | Search topics |
@@ -133,11 +152,12 @@ thread: the plugin's hook runs them and gives Claude the result (2.1.1). You can
 ### Normal claude.ai chats
 
 claude.ai loads only a plugin's skills and commands in normal chats, with no hooks and no local
-tools, so nothing can be stored there on its own. Type `/context-graph:save` in a chat and Claude
+tools, so the plugin stores nothing there on its own. Type `/context-graph:save` in a chat and
+Claude adds it to your Memory artifact (above) when the chat has artifact tools. Otherwise it
 saves it as a memory file, `<title>.context-graph.json` (format `context-graph-chat/1`): every
 message word for word (secrets left out), plus the topics Claude picked, each citing its messages.
-Upload the file to a Claude project and it is merged into that project's memory on the next
-message there, once. Attach it to a later chat to carry on where you left off, or add it to a
+Add the file on the Memory page, or upload it to a Claude project and it is merged into that
+project's memory on the next message there, once. Attach it to a later chat to carry on where you left off, or add it to a
 Claude Code project's memory with `node scripts/cli.mjs import --file <file>`. `/context-graph:find`
 and `:map` in a chat search your earlier chats with claude.ai's own chat search (turn it on in
 claude.ai's memory settings) and any memory file attached, and `:view` draws the chat as a map.
@@ -185,7 +205,10 @@ Claude also gets:
 - `/context-graph:off` covers everything typed while off: it is never indexed, stored or served,
   also after `:on`. A forked session starts private or off when its parent was.
 - Nothing leaves your machine except the Haiku indexing call, which is Claude Code itself on your
-  own account. The plugin declares no network hosts.
+  own account, and what Claude sends to your Memory artifact when you save (topics, gists and short
+  quotes, never whole conversations). The plugin declares no network hosts.
+- The Memory artifact is private to you; its database rules let only you and editors you add
+  read or write it.
 
 ## Settings
 
@@ -210,6 +233,7 @@ project `.context-graph/config.json` in its files (every thread), then
 | `keepSources` | `true` | Keep turns word for word, so recall works after Claude Code deletes old transcripts. |
 | `shareProjectMemory` | `true` | In a Claude project, one memory for all its threads. `false` keeps each thread's own. |
 | `mapRefreshMinutes` | `10` | How often, at most, the map is redrawn after indexing. `0` turns that off. |
+| `hub` | `true` | Save offers each conversation to the Memory artifact in your sidebar. `false` turns that off. |
 | `indexCommand` | `null` | Your own indexer: an argv array that reads the prompt on stdin and prints the answer. |
 | `indexBudgetUsd` | `0.05` | Spending cap per index call, for API-key users. |
 

@@ -1,7 +1,7 @@
 {
   "name": "context-graph",
-  "version": "2.2.1",
-  "description": "Memory of past sessions that saves tokens. Each project keeps a graph of the decisions, facts, tasks and files its sessions settled, and every turn word for word. Matching topics ride along with your prompt (no model call), Claude recalls exact earlier turns instead of re-reading or re-asking, a compaction loses nothing, and /context-graph:view draws it all as a map. Works in Claude Code, Cowork and across every thread of a Claude project; in normal claude.ai chats, /context-graph:save keeps a chat as a memory file that joins a project's memory when uploaded.",
+  "version": "2.3.0",
+  "description": "Memory of past sessions that saves tokens. Each project keeps a graph of the decisions, facts, tasks and files its sessions settled, and every turn word for word. Matching topics ride along with your prompt (no model call), Claude recalls exact earlier turns instead of re-reading or re-asking, a compaction loses nothing, and /context-graph:view draws it all as a map. Works in Claude Code, Cowork and across every thread of a Claude project; /context-graph:hub pins one Memory map of every chat to the claude.ai sidebar, and /context-graph:save in any chat, project or session adds that conversation to it, so every chat can read what the others settled.",
   "author": {
     "name": "William20100221",
     "url": "https://github.com/William20100221"
